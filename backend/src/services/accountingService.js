@@ -152,7 +152,7 @@ async function recalculateSaleStatus(saleId, session = null) {
  * @param {string|ObjectId} partyId
  * @returns {Promise<Array>}
  */
-async function computePartyBalances(sales, payments, allocations) {
+async function computePartyBalances(sales, payments, allocations, openingBalances = []) {
   // Identify all currencies involved
   const currencySet = new Set(['INR']);
   sales.forEach(s => {
@@ -160,6 +160,9 @@ async function computePartyBalances(sales, payments, allocations) {
   });
   payments.forEach(p => {
     if (p.currency) currencySet.add(p.currency);
+  });
+  openingBalances.forEach(ob => {
+    if (ob.currency) currencySet.add(ob.currency);
   });
 
   // Calculate unallocated payment amount (advance) per currency
@@ -218,6 +221,22 @@ async function computePartyBalances(sales, payments, allocations) {
     }
   }
 
+  // Apply opening balances: 'receivable' adds to totalSales (money owed to us from before),
+  // 'cash_held' and 'payable' reduce outstanding (pre-existing credit in our favour).
+  for (const ob of openingBalances) {
+    const curr = ob.currency;
+    if (!resultByCurrency[curr]) {
+      resultByCurrency[curr] = { currency: curr, totalSales: 0, totalAllocated: 0, outstanding: 0, advance: 0 };
+    }
+    if (ob.balanceType === 'receivable') {
+      // Party owes us this amount — adds to outstanding
+      resultByCurrency[curr].totalSales = decimal.add(resultByCurrency[curr].totalSales, ob.amount);
+    } else {
+      // 'cash_held' or 'payable' — we already hold credit, reduces outstanding
+      resultByCurrency[curr].totalAllocated = decimal.add(resultByCurrency[curr].totalAllocated, ob.amount);
+    }
+  }
+
   return Object.values(resultByCurrency).map(item => {
     item.totalSales = decimal.round2(item.totalSales);
     item.totalAllocated = decimal.round2(item.totalAllocated);
@@ -229,17 +248,11 @@ async function getPartyBalances(userId, partyId) {
   const partyObjectId = new mongoose.Types.ObjectId(partyId);
   const userObjectId = new mongoose.Types.ObjectId(userId);
 
-  const sales = await Sale.find({
-    user: userObjectId,
-    party: partyObjectId,
-    status: { $ne: 'cancelled' }
-  });
-
-  const payments = await Payment.find({
-    user: userObjectId,
-    party: partyObjectId,
-    isReversed: false
-  });
+  const [sales, payments, openingBalances] = await Promise.all([
+    Sale.find({ user: userObjectId, party: partyObjectId, status: { $ne: 'cancelled' } }),
+    Payment.find({ user: userObjectId, party: partyObjectId, isReversed: false }),
+    OpeningBalance.find({ user: userObjectId, party: partyObjectId }),
+  ]);
 
   const paymentIds = payments.map(p => p._id);
   const saleIds = sales.map(s => s._id);
@@ -252,7 +265,7 @@ async function getPartyBalances(userId, partyId) {
       })
     : [];
 
-  return computePartyBalances(sales, payments, allocations);
+  return computePartyBalances(sales, payments, allocations, openingBalances);
 }
 
 /**
@@ -265,16 +278,11 @@ async function getAllPartyBalances(userId, partyIds) {
   const partyObjectIds = partyIds.map(id => (typeof id === 'string' ? new mongoose.Types.ObjectId(id) : id));
   if (partyObjectIds.length === 0) return {};
 
-  const sales = await Sale.find({
-    user: userObjectId,
-    party: { $in: partyObjectIds },
-    status: { $ne: 'cancelled' }
-  });
-  const payments = await Payment.find({
-    user: userObjectId,
-    party: { $in: partyObjectIds },
-    isReversed: false
-  });
+  const [sales, payments, openingBalancesAll] = await Promise.all([
+    Sale.find({ user: userObjectId, party: { $in: partyObjectIds }, status: { $ne: 'cancelled' } }),
+    Payment.find({ user: userObjectId, party: { $in: partyObjectIds }, isReversed: false }),
+    OpeningBalance.find({ user: userObjectId, party: { $in: partyObjectIds } }),
+  ]);
 
   const paymentIds = payments.map(p => p._id);
   const saleIds = sales.map(s => s._id);
@@ -290,15 +298,21 @@ async function getAllPartyBalances(userId, partyIds) {
   const salesByParty = {};
   const paymentsByParty = {};
   const allocationsByParty = {};
+  const openingBalancesByParty = {};
   partyObjectIds.forEach(pid => {
     const k = key(pid);
     salesByParty[k] = [];
     paymentsByParty[k] = [];
     allocationsByParty[k] = [];
+    openingBalancesByParty[k] = [];
   });
 
   sales.forEach(s => { if (salesByParty[key(s.party)]) salesByParty[key(s.party)].push(s); });
   payments.forEach(p => { if (paymentsByParty[key(p.party)]) paymentsByParty[key(p.party)].push(p); });
+  openingBalancesAll.forEach(ob => {
+    const k = key(ob.party);
+    if (openingBalancesByParty[k]) openingBalancesByParty[k].push(ob);
+  });
 
   // Map each allocation to its party via its sale (allocations always have a sale)
   const saleToParty = {};
@@ -313,7 +327,7 @@ async function getAllPartyBalances(userId, partyIds) {
   // Run computePartyBalances for all parties in PARALLEL and await all results
   const partyIdKeys = partyObjectIds.map(pid => key(pid));
   const balancesResults = await Promise.all(
-    partyIdKeys.map(k => computePartyBalances(salesByParty[k] || [], paymentsByParty[k] || [], allocationsByParty[k] || []))
+    partyIdKeys.map(k => computePartyBalances(salesByParty[k] || [], paymentsByParty[k] || [], allocationsByParty[k] || [], openingBalancesByParty[k] || []))
   );
 
   const result = {};

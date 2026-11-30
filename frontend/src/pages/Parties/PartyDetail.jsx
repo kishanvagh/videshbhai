@@ -1,22 +1,41 @@
 import React, { useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { ArrowLeft, MapPin, Mail, Phone, Globe } from 'lucide-react';
-import { getParty, getPartyLedger, getPartyBalances } from '../../api/parties';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { ArrowLeft, MapPin, Mail, Phone, Globe, Trash2 } from 'lucide-react';
+import { getParty, getPartyLedger, getPartyBalances, deleteOpeningBalance } from '../../api/parties';
 import { getSales } from '../../api/sales';
 import { getExchanges, getExchangeINRPayments } from '../../api/exchanges';
 import { getPayments } from '../../api/payments';
 import TopBar from '../../components/Layout/TopBar';
 import { PageLoader } from '../../components/UI/LoadingSpinner';
 import { formatCurrency, formatDate, getCurrencySymbol } from '../../utils/formatters';
+import toast from 'react-hot-toast';
 
 const TABS = ['Ledger', 'Balances', 'Sales', 'Payments', 'Exchanges'];
 
 export default function PartyDetail() {
   const { id } = useParams();
+  const queryClient = useQueryClient();
   // Default to 'Ledger' so opening a party via the eye icon immediately shows
   // every recorded entry for that party with its date.
   const [tab, setTab] = useState('Ledger');
+  const [deletingObId, setDeletingObId] = useState(null);
+
+  const handleDeleteOpeningBalance = async (entryId) => {
+    if (!window.confirm('Delete this opening balance entry? This cannot be undone.')) return;
+    try {
+      setDeletingObId(entryId);
+      await deleteOpeningBalance(entryId);
+      toast.success('Opening balance entry deleted');
+      // Refresh both ledger and party (balances) data
+      queryClient.invalidateQueries({ queryKey: ['party-ledger', id] });
+      queryClient.invalidateQueries({ queryKey: ['party', id] });
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to delete entry');
+    } finally {
+      setDeletingObId(null);
+    }
+  };
 
   const { data: partyData, isLoading: partyLoading } = useQuery({
     queryKey: ['party', id],
@@ -176,13 +195,14 @@ export default function PartyDetail() {
                       <th className="text-left py-2 px-3 text-gray-500 font-medium">Ccy</th>
                       <th className="text-right py-2 px-3 text-gray-500 font-medium">Balance</th>
                       <th className="text-left py-2 px-3 text-gray-500 font-medium">Ref</th>
+                      <th className="text-center py-2 px-3 text-gray-500 font-medium">Action</th>
                     </tr>
                   </thead>
                   <tbody>
                     {(() => {
                       const ledgerEntries = ledgerData?.data?.data?.ledger || ledgerData?.data?.ledger || [];
                       if (ledgerEntries.length === 0) return (
-                        <tr><td colSpan={8} className="py-8 text-center text-gray-400 text-sm">No ledger entries found for this party.</td></tr>
+                        <tr><td colSpan={9} className="py-8 text-center text-gray-400 text-sm">No ledger entries found for this party.</td></tr>
                       );
                       return ledgerEntries.map((entry, i) => (
                         <tr key={i} className="border-b border-gray-50 hover:bg-gray-50">
@@ -193,9 +213,10 @@ export default function PartyDetail() {
                               entry.type === 'payment' ? 'bg-green-50 text-green-600' :
                               entry.type === 'exchange' ? 'bg-purple-50 text-purple-600' :
                               entry.type === 'exchange_installment' ? 'bg-orange-50 text-orange-600' :
+                              entry.type === 'opening_balance' ? 'bg-yellow-50 text-yellow-700' :
                               'bg-gray-50 text-gray-500'
                             }`}>
-                              {entry.type}
+                              {entry.type === 'opening_balance' ? 'Opening Bal.' : entry.type}
                             </span>
                           </td>
                           <td className="py-2 px-3 text-gray-700 max-w-xs truncate">{entry.description}</td>
@@ -210,6 +231,18 @@ export default function PartyDetail() {
                             {formatCurrency(Math.abs(entry.balance), entry.currency)}
                           </td>
                           <td className="py-2 px-3 text-gray-400 text-xs">{entry.reference}</td>
+                          <td className="py-2 px-3 text-center">
+                            {entry.type === 'opening_balance' && (
+                              <button
+                                onClick={() => handleDeleteOpeningBalance(entry.id)}
+                                disabled={deletingObId === entry.id}
+                                title="Delete this opening balance entry"
+                                className="p-1 rounded hover:bg-red-50 text-gray-300 hover:text-red-500 transition-colors disabled:opacity-50"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </td>
                         </tr>
                       ));
                     })()}

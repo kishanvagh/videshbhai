@@ -3,6 +3,7 @@ const Payment = require('../models/Payment');
 const PaymentAllocation = require('../models/PaymentAllocation');
 const CurrencyExchange = require('../models/CurrencyExchange');
 const Party = require('../models/Party');
+const OpeningBalance = require('../models/OpeningBalance');
 const accountingService = require('../services/accountingService');
 const { success, error } = require('../utils/apiResponse');
 const decimal = require('../utils/decimal');
@@ -86,11 +87,43 @@ const getOutstandingReport = async (req, res, next) => {
     const result = [];
     for (const sale of sales) {
       const outstanding = await accountingService.getSaleOutstanding(sale._id);
-      // Only include invoices with an outstanding foreign-currency balance.
-      // INR-only outstanding is excluded per business requirement.
-      if (outstanding.outstandingForeign > 0.01) {
+      // Include invoices with any outstanding balance (foreign or INR)
+      if (outstanding.outstandingForeign > 0.01 || outstanding.outstandingINR > 0.01) {
         result.push({ sale, outstanding });
       }
+    }
+
+    // Also include opening balance receivables that have no linked sale
+    const obFilter = { user: req.user.id, balanceType: 'receivable' };
+    if (req.query.party) obFilter.party = req.query.party;
+    if (req.query.currency) obFilter.currency = req.query.currency;
+
+    const openingReceivables = await OpeningBalance.find(obFilter)
+      .populate('party', 'name country')
+      .sort({ effectiveDate: 1 });
+
+    for (const ob of openingReceivables) {
+      // Represent the opening balance as a synthetic invoice entry
+      const isForeign = ob.currency && ob.currency !== 'INR';
+      result.push({
+        sale: {
+          _id: ob._id,
+          party: ob.party,
+          saleDate: ob.effectiveDate,
+          invoiceNumber: 'OB-' + ob._id.toString().slice(-6).toUpperCase(),
+          productName: 'Opening Balance',
+          saleAmountINR: isForeign ? 0 : ob.amount,
+          saleAmountForeign: isForeign ? ob.amount : 0,
+          foreignCurrency: ob.currency,
+          status: 'active',
+          isOpeningBalance: true,
+        },
+        outstanding: {
+          outstandingINR: isForeign ? 0 : ob.amount,
+          outstandingForeign: isForeign ? ob.amount : 0,
+          foreignCurrency: ob.currency,
+        }
+      });
     }
 
     return success(res, { invoices: result, count: result.length });
