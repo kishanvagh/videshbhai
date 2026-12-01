@@ -9,28 +9,17 @@ const Party = require('../models/Party');
 const decimal = require('../utils/decimal');
 
 /**
- * Get outstanding balance for a specific sale
- * @param {string|ObjectId} saleId
- * @returns {Promise<Object>}
+ * Compute direct PaymentAllocation totals for a single sale in its primary currency.
+ * @param {Object} sale
+ * @param {Array} saleAllocations - non-reversed PaymentAllocations for this sale
+ * @returns {{ isForeign: boolean, allocatedForeign: number, allocatedINR: number }}
  */
-async function getSaleOutstanding(saleId) {
-  const sale = await Sale.findById(saleId);
-  if (!sale) {
-    throw new Error('Sale not found');
-  }
-
-  // Sum all non-reversed PaymentAllocations for this sale
-  const allocations = await PaymentAllocation.find({
-    sale: saleId,
-    isReversed: false
-  });
-
-  const isForeign = sale.foreignCurrency && sale.foreignCurrency !== 'INR' && sale.saleAmountForeign > 0;
-
+function computeDirectAllocatedForSale(sale, saleAllocations) {
+  const isForeign = Boolean(sale.foreignCurrency && sale.foreignCurrency !== 'INR' && sale.saleAmountForeign > 0);
   let allocatedForeign = 0;
   let allocatedINR = 0;
 
-  for (const alloc of allocations) {
+  for (const alloc of saleAllocations) {
     if (isForeign) {
       if (alloc.currency === sale.foreignCurrency) {
         allocatedForeign = decimal.add(allocatedForeign, alloc.allocatedAmount);
@@ -57,22 +46,266 @@ async function getSaleOutstanding(saleId) {
     }
   }
 
-  allocatedForeign = decimal.round2(allocatedForeign);
-  allocatedINR = decimal.round2(allocatedINR);
+  return {
+    isForeign,
+    allocatedForeign: decimal.round2(allocatedForeign),
+    allocatedINR: decimal.round2(allocatedINR),
+  };
+}
+
+/**
+ * Distribute a party's `payable` opening balances chronologically across its
+ * receivable opening balances and unpaid sales per currency.
+ * When we owe a party (payable), sales to that party cut from that payable due
+ * first; only any excess above our payable due remains receivable/outstanding.
+ *
+ * @param {Array} sales - non-cancelled sales for one party
+ * @param {Array} allocations - non-reversed payment allocations for those sales
+ * @param {Array} openingBalances - opening balances for that party
+ * @returns {{ saleOffsets: Object<string, number>, obOffsets: Object<string, number>, remainingPayableByCurrency: Object<string, number> }}
+ */
+function computePartyPayableOffsets(sales, allocations, openingBalances) {
+  const saleOffsets = {};
+  const obOffsets = {};
+  const remainingPayableByCurrency = {};
+
+  const payableByCurrency = {};
+  (openingBalances || []).forEach((ob) => {
+    if (ob.balanceType === 'payable' && ob.currency && ob.amount > 0) {
+      payableByCurrency[ob.currency] = decimal.add(payableByCurrency[ob.currency] || 0, ob.amount);
+    }
+  });
+
+  const payableCurrencies = Object.keys(payableByCurrency);
+  if (payableCurrencies.length === 0) {
+    return { saleOffsets, obOffsets, remainingPayableByCurrency };
+  }
+
+  const allocsBySale = {};
+  (allocations || []).forEach((a) => {
+    const sid = String(a.sale);
+    if (!allocsBySale[sid]) allocsBySale[sid] = [];
+    allocsBySale[sid].push(a);
+  });
+
+  // Group debits (receivable OBs + unpaid portion of sales) by currency
+  const debitsByCurrency = {};
+  payableCurrencies.forEach((curr) => { debitsByCurrency[curr] = []; });
+
+  (openingBalances || []).forEach((ob) => {
+    if (ob.balanceType === 'receivable' && ob.amount > 0 && debitsByCurrency[ob.currency]) {
+      debitsByCurrency[ob.currency].push({
+        kind: 'ob',
+        id: String(ob._id),
+        date: ob.effectiveDate || ob.createdAt || 0,
+        createdAt: ob.createdAt || 0,
+        amount: decimal.round2(ob.amount),
+      });
+    }
+  });
+
+  (sales || []).forEach((sale) => {
+    const { isForeign, allocatedForeign, allocatedINR } = computeDirectAllocatedForSale(
+      sale,
+      allocsBySale[String(sale._id)] || []
+    );
+    const curr = isForeign ? sale.foreignCurrency : 'INR';
+    if (!debitsByCurrency[curr]) return;
+
+    const total = isForeign ? sale.saleAmountForeign : sale.saleAmountINR;
+    const directAlloc = isForeign ? allocatedForeign : allocatedINR;
+    const unpaid = Math.max(0, decimal.round2(decimal.subtract(total, directAlloc)));
+
+    if (unpaid > 0) {
+      debitsByCurrency[curr].push({
+        kind: 'sale',
+        id: String(sale._id),
+        date: sale.saleDate || sale.createdAt || 0,
+        createdAt: sale.createdAt || 0,
+        amount: unpaid,
+      });
+    }
+  });
+
+  for (const curr of payableCurrencies) {
+    let remainingPayable = decimal.round2(payableByCurrency[curr] || 0);
+    const debits = debitsByCurrency[curr].sort((a, b) => {
+      const diff = new Date(a.date) - new Date(b.date);
+      if (diff !== 0) return diff;
+      const cDiff = new Date(a.createdAt) - new Date(b.createdAt);
+      if (cDiff !== 0) return cDiff;
+      return a.id.localeCompare(b.id);
+    });
+
+    for (const debit of debits) {
+      if (remainingPayable <= 0.001) break;
+      const offset = decimal.round2(Math.min(debit.amount, remainingPayable));
+      if (offset > 0) {
+        if (debit.kind === 'sale') {
+          saleOffsets[debit.id] = offset;
+        } else {
+          obOffsets[debit.id] = offset;
+        }
+        remainingPayable = decimal.round2(Math.max(0, decimal.subtract(remainingPayable, offset)));
+      }
+    }
+
+    remainingPayableByCurrency[curr] = remainingPayable;
+  }
+
+  return { saleOffsets, obOffsets, remainingPayableByCurrency };
+}
+
+/**
+ * Batch-compute payable opening-balance offsets for a list of parties.
+ * @param {string|ObjectId} userId
+ * @param {Array<string|ObjectId>} partyIds
+ * @returns {Promise<{ saleOffsets: Object<string, number>, obOffsets: Object<string, number>, remainingByParty: Object<string, Object<string, number>> }>}
+ */
+async function getPartyPayableOffsetsBatch(userId, partyIds) {
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  const uniqueIds = [...new Set((partyIds || []).filter(Boolean).map(id => String(id)))];
+  if (uniqueIds.length === 0) {
+    return { saleOffsets: {}, obOffsets: {}, remainingByParty: {} };
+  }
+
+  const partyObjectIds = uniqueIds.map(id => new mongoose.Types.ObjectId(id));
+
+  // First check which parties actually have any 'payable' opening balances
+  const payableObs = await OpeningBalance.find({
+    user: userObjectId,
+    party: { $in: partyObjectIds },
+    balanceType: 'payable'
+  });
+
+  if (payableObs.length === 0) {
+    return { saleOffsets: {}, obOffsets: {}, remainingByParty: {} };
+  }
+
+  const partiesWithPayableIds = [...new Set(payableObs.map(ob => String(ob.party)))].map(
+    id => new mongoose.Types.ObjectId(id)
+  );
+
+  const [sales, receivableObs] = await Promise.all([
+    Sale.find({ user: userObjectId, party: { $in: partiesWithPayableIds }, status: { $ne: 'cancelled' } }),
+    OpeningBalance.find({ user: userObjectId, party: { $in: partiesWithPayableIds }, balanceType: 'receivable' }),
+  ]);
+
+  const saleIds = sales.map(s => s._id);
+  const allocations = saleIds.length
+    ? await PaymentAllocation.find({ user: userObjectId, sale: { $in: saleIds }, isReversed: false })
+    : [];
+
+  const salesByParty = {};
+  const obsByParty = {};
+  const allocsByParty = {};
+  const saleToParty = {};
+
+  partiesWithPayableIds.forEach(pid => {
+    const k = String(pid);
+    salesByParty[k] = [];
+    obsByParty[k] = [];
+    allocsByParty[k] = [];
+  });
+
+  sales.forEach(s => {
+    const k = String(s.party);
+    saleToParty[String(s._id)] = k;
+    if (salesByParty[k]) salesByParty[k].push(s);
+  });
+  payableObs.forEach(ob => {
+    const k = String(ob.party);
+    if (obsByParty[k]) obsByParty[k].push(ob);
+  });
+  receivableObs.forEach(ob => {
+    const k = String(ob.party);
+    if (obsByParty[k]) obsByParty[k].push(ob);
+  });
+  allocations.forEach(a => {
+    const pk = saleToParty[String(a.sale)];
+    if (pk && allocsByParty[pk]) allocsByParty[pk].push(a);
+  });
+
+  const saleOffsets = {};
+  const obOffsets = {};
+  const remainingByParty = {};
+
+  for (const pid of partiesWithPayableIds) {
+    const k = String(pid);
+    const res = computePartyPayableOffsets(salesByParty[k], allocsByParty[k], obsByParty[k]);
+    Object.assign(saleOffsets, res.saleOffsets);
+    Object.assign(obOffsets, res.obOffsets);
+    remainingByParty[k] = res.remainingPayableByCurrency;
+  }
+
+  return { saleOffsets, obOffsets, remainingByParty };
+}
+
+/**
+ * Get outstanding balance for a specific sale
+ * @param {string|ObjectId} saleId
+ * @param {number|null} precomputedPayableOffset - optional precomputed offset from payable opening balances
+ * @returns {Promise<Object>}
+ */
+async function getSaleOutstanding(saleId, precomputedPayableOffset = null) {
+  const sale = await Sale.findById(saleId);
+  if (!sale) {
+    throw new Error('Sale not found');
+  }
+
+  // Sum all non-reversed PaymentAllocations for this sale
+  const allocations = await PaymentAllocation.find({
+    sale: saleId,
+    isReversed: false
+  });
+
+  let { isForeign, allocatedForeign, allocatedINR } = computeDirectAllocatedForSale(sale, allocations);
+
+  // Determine how much of this sale is offset by the party's payable opening balance
+  let payableOffset = precomputedPayableOffset;
+  if (payableOffset === null && sale.party && sale.status !== 'cancelled') {
+    const saleCurrency = isForeign ? sale.foreignCurrency : 'INR';
+    const hasPayable = await OpeningBalance.exists({
+      user: sale.user,
+      party: sale.party,
+      balanceType: 'payable',
+      currency: saleCurrency
+    });
+    if (hasPayable) {
+      const { saleOffsets } = await getPartyPayableOffsetsBatch(sale.user, [sale.party]);
+      payableOffset = saleOffsets[String(sale._id)] || 0;
+    } else {
+      payableOffset = 0;
+    }
+  }
+  payableOffset = payableOffset || 0;
 
   let outstandingForeign = 0;
   let outstandingINR = 0;
+  let payableOffsetForeign = 0;
+  let payableOffsetINR = 0;
 
   if (isForeign) {
-    outstandingForeign = Math.max(0, decimal.subtract(sale.saleAmountForeign, allocatedForeign));
+    const unpaidForeign = Math.max(0, decimal.subtract(sale.saleAmountForeign, allocatedForeign));
+    payableOffsetForeign = decimal.round2(Math.min(unpaidForeign, payableOffset));
+    const totalSettledForeign = decimal.add(allocatedForeign, payableOffsetForeign);
+
+    outstandingForeign = Math.max(0, decimal.subtract(sale.saleAmountForeign, totalSettledForeign));
     outstandingForeign = decimal.round2(outstandingForeign);
-    
+
     // Calculate proportional INR outstanding
-    const ratio = sale.saleAmountForeign > 0 ? (allocatedForeign / sale.saleAmountForeign) : 1;
-    allocatedINR = decimal.round2(sale.saleAmountINR * Math.min(1, ratio));
-    outstandingINR = Math.max(0, decimal.round2(decimal.subtract(sale.saleAmountINR, allocatedINR)));
+    const ratio = sale.saleAmountForeign > 0 ? (totalSettledForeign / sale.saleAmountForeign) : 1;
+    const totalSettledINR = decimal.round2(sale.saleAmountINR * Math.min(1, ratio));
+    const paymentRatio = sale.saleAmountForeign > 0 ? (allocatedForeign / sale.saleAmountForeign) : 1;
+    allocatedINR = decimal.round2(sale.saleAmountINR * Math.min(1, paymentRatio));
+    payableOffsetINR = Math.max(0, decimal.round2(decimal.subtract(totalSettledINR, allocatedINR)));
+    outstandingINR = Math.max(0, decimal.round2(decimal.subtract(sale.saleAmountINR, totalSettledINR)));
   } else {
-    outstandingINR = Math.max(0, decimal.subtract(sale.saleAmountINR, allocatedINR));
+    const unpaidINR = Math.max(0, decimal.subtract(sale.saleAmountINR, allocatedINR));
+    payableOffsetINR = decimal.round2(Math.min(unpaidINR, payableOffset));
+    const totalSettledINR = decimal.add(allocatedINR, payableOffsetINR);
+
+    outstandingINR = Math.max(0, decimal.subtract(sale.saleAmountINR, totalSettledINR));
     outstandingINR = decimal.round2(outstandingINR);
     allocatedForeign = 0;
     outstandingForeign = 0;
@@ -86,6 +319,8 @@ async function getSaleOutstanding(saleId) {
     totalSaleForeign: sale.saleAmountForeign,
     allocatedINR,
     allocatedForeign,
+    payableOffsetINR,
+    payableOffsetForeign,
     outstandingINR,
     outstandingForeign,
     status: sale.status
@@ -96,9 +331,10 @@ async function getSaleOutstanding(saleId) {
  * Recalculate and update sale status in database based on current allocations
  * @param {string|ObjectId} saleId
  * @param {ClientSession} session - optional mongoose session
+ * @param {number|null} precomputedPayableOffset - optional precomputed payable offset
  * @returns {Promise<string>}
  */
-async function recalculateSaleStatus(saleId, session = null) {
+async function recalculateSaleStatus(saleId, session = null, precomputedPayableOffset = null) {
   const query = Sale.findById(saleId);
   if (session) query.session(session);
   const sale = await query;
@@ -111,7 +347,14 @@ async function recalculateSaleStatus(saleId, session = null) {
     return 'cancelled';
   }
 
-  const { outstandingForeign, outstandingINR, allocatedForeign, allocatedINR } = await getSaleOutstanding(saleId);
+  const {
+    outstandingForeign,
+    outstandingINR,
+    allocatedForeign,
+    allocatedINR,
+    payableOffsetForeign,
+    payableOffsetINR
+  } = await getSaleOutstanding(saleId, precomputedPayableOffset);
 
   const isForeign = sale.foreignCurrency && sale.foreignCurrency !== 'INR' && sale.saleAmountForeign > 0;
   let newStatus = 'active';
@@ -119,7 +362,7 @@ async function recalculateSaleStatus(saleId, session = null) {
   if (isForeign) {
     if (outstandingForeign <= 0.01) {
       newStatus = 'settled';
-    } else if (allocatedForeign > 0.01) {
+    } else if (decimal.add(allocatedForeign, payableOffsetForeign || 0) > 0.01) {
       newStatus = 'partial';
     } else {
       newStatus = 'active';
@@ -127,7 +370,7 @@ async function recalculateSaleStatus(saleId, session = null) {
   } else {
     if (outstandingINR <= 0.01) {
       newStatus = 'settled';
-    } else if (allocatedINR > 0.01) {
+    } else if (decimal.add(allocatedINR, payableOffsetINR || 0) > 0.01) {
       newStatus = 'partial';
     } else {
       newStatus = 'active';
@@ -144,6 +387,27 @@ async function recalculateSaleStatus(saleId, session = null) {
   }
 
   return newStatus;
+}
+
+/**
+ * Recalculate statuses for all non-cancelled sales of a party.
+ * Useful when an OpeningBalance or Sale for the party changes.
+ * @param {string|ObjectId} userId
+ * @param {string|ObjectId} partyId
+ */
+async function recalculatePartySalesStatus(userId, partyId) {
+  if (!partyId) return;
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  const partyObjectId = new mongoose.Types.ObjectId(partyId);
+
+  const [sales, { saleOffsets }] = await Promise.all([
+    Sale.find({ user: userObjectId, party: partyObjectId, status: { $ne: 'cancelled' } }).select('_id'),
+    getPartyPayableOffsetsBatch(userId, [partyId]),
+  ]);
+
+  for (const sale of sales) {
+    await recalculateSaleStatus(sale._id, null, saleOffsets[String(sale._id)] || 0);
+  }
 }
 
 /**
@@ -221,18 +485,29 @@ async function computePartyBalances(sales, payments, allocations, openingBalance
     }
   }
 
-  // Apply opening balances: 'receivable' adds to totalSales (money owed to us from before),
-  // 'cash_held' and 'payable' reduce outstanding (pre-existing credit in our favour).
+  const payableByCurrency = {};
+  for (const curr of currencySet) {
+    payableByCurrency[curr] = 0;
+  }
+
+  // Apply opening balances:
+  // - 'receivable' adds to totalSales (money owed to us from before)
+  // - 'cash_held' adds to totalAllocated (pre-existing credit in our favour)
+  // - 'payable' is tracked as payableOpening (money we owe the party; cuts from sales first)
   for (const ob of openingBalances) {
     const curr = ob.currency;
     if (!resultByCurrency[curr]) {
       resultByCurrency[curr] = { currency: curr, totalSales: 0, totalAllocated: 0, outstanding: 0, advance: 0 };
+      payableByCurrency[curr] = 0;
     }
     if (ob.balanceType === 'receivable') {
       // Party owes us this amount — adds to outstanding
       resultByCurrency[curr].totalSales = decimal.add(resultByCurrency[curr].totalSales, ob.amount);
+    } else if (ob.balanceType === 'payable') {
+      // We owe the party this amount — sales cut from this due first
+      payableByCurrency[curr] = decimal.add(payableByCurrency[curr] || 0, ob.amount);
     } else {
-      // 'cash_held' or 'payable' — we already hold credit, reduces outstanding
+      // 'cash_held' — pre-existing credit, reduces outstanding
       resultByCurrency[curr].totalAllocated = decimal.add(resultByCurrency[curr].totalAllocated, ob.amount);
     }
   }
@@ -240,7 +515,15 @@ async function computePartyBalances(sales, payments, allocations, openingBalance
   return Object.values(resultByCurrency).map(item => {
     item.totalSales = decimal.round2(item.totalSales);
     item.totalAllocated = decimal.round2(item.totalAllocated);
-    item.outstanding = Math.max(0, decimal.round2(decimal.subtract(item.totalSales, item.totalAllocated)));
+    const payableOpening = decimal.round2(payableByCurrency[item.currency] || 0);
+    const netBeforePayable = decimal.subtract(item.totalSales, item.totalAllocated);
+    const payableOffset = netBeforePayable > 0
+      ? decimal.round2(Math.min(netBeforePayable, payableOpening))
+      : 0;
+    item.payableOpening = payableOpening;
+    item.payableOffset = payableOffset;
+    item.payableDue = Math.max(0, decimal.round2(decimal.subtract(payableOpening, payableOffset)));
+    item.outstanding = Math.max(0, decimal.round2(decimal.subtract(netBeforePayable, payableOffset)));
     return item;
   });
 }
@@ -352,12 +635,15 @@ async function getAllPartyBalances(userId, partyIds) {
 async function computeAutoPaymentAllocation(userId, partyId, amount, paymentCurrency) {
   const userObjectId = new mongoose.Types.ObjectId(userId);
 
-  const sales = await Sale.find({
-    user: userObjectId,
-    party: partyId,
-    status: { $in: ['active', 'partial'] },
-    foreignCurrency: paymentCurrency
-  }).sort({ saleDate: 1, createdAt: 1 });
+  const [sales, { saleOffsets }] = await Promise.all([
+    Sale.find({
+      user: userObjectId,
+      party: partyId,
+      status: { $in: ['active', 'partial'] },
+      foreignCurrency: paymentCurrency
+    }).sort({ saleDate: 1, createdAt: 1 }),
+    getPartyPayableOffsetsBatch(userId, [partyId]),
+  ]);
 
   const allocations = [];
   let remaining = parseFloat(amount) || 0;
@@ -365,7 +651,7 @@ async function computeAutoPaymentAllocation(userId, partyId, amount, paymentCurr
   for (const sale of sales) {
     if (remaining <= 0.001) break;
 
-    const outstanding = await getSaleOutstanding(sale._id);
+    const outstanding = await getSaleOutstanding(sale._id, saleOffsets[String(sale._id)] || 0);
     const isForeign = sale.foreignCurrency && sale.foreignCurrency !== 'INR' && parseFloat(sale.saleAmountForeign || 0) > 0;
     const outstandingAmt = parseFloat(isForeign ? (outstanding.outstandingForeign || 0) : (outstanding.outstandingINR || 0));
 
@@ -750,8 +1036,13 @@ async function getDashboardSummary(userId, filters = {}) {
 }
 
 module.exports = {
+  computeDirectAllocatedForSale,
+  computePartyPayableOffsets,
+  getPartyPayableOffsetsBatch,
   getSaleOutstanding,
   recalculateSaleStatus,
+  recalculatePartySalesStatus,
+  computePartyBalances,
   getPartyBalances,
   getAllPartyBalances,
   computeAutoPaymentAllocation,

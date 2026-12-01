@@ -1,5 +1,6 @@
 const OpeningBalance = require('../models/OpeningBalance');
 const AuditLog = require('../models/AuditLog');
+const accountingService = require('../services/accountingService');
 const { success, error } = require('../utils/apiResponse');
 
 const getOpeningBalances = async (req, res, next) => {
@@ -33,6 +34,9 @@ const createOpeningBalance = async (req, res, next) => {
       description,
       effectiveDate: new Date(effectiveDate),
     });
+    if (balance.party) {
+      await accountingService.recalculatePartySalesStatus(req.user.id, balance.party);
+    }
     await balance.populate('party', 'name country');
     await AuditLog.create({ user: req.user.id, entityType: 'OpeningBalance', entityId: balance._id, action: 'create', after: balance.toObject(), ip: req.ip });
     return success(res, balance, 'Opening balance created', 201);
@@ -48,6 +52,10 @@ const updateOpeningBalance = async (req, res, next) => {
       if (req.body[f] !== undefined) balance[f] = req.body[f];
     });
     await balance.save();
+    const affectedParties = new Set([before.party, balance.party].filter(Boolean).map(String));
+    for (const pid of affectedParties) {
+      await accountingService.recalculatePartySalesStatus(req.user.id, pid);
+    }
     await AuditLog.create({ user: req.user.id, entityType: 'OpeningBalance', entityId: balance._id, action: 'update', before, after: balance.toObject(), ip: req.ip });
     return success(res, balance, 'Opening balance updated');
   } catch (err) { next(err); }
@@ -57,6 +65,9 @@ const deleteOpeningBalance = async (req, res, next) => {
   try {
     const balance = await OpeningBalance.findOneAndDelete({ _id: req.params.id, user: req.user.id });
     if (!balance) return error(res, 'Opening balance not found', 404);
+    if (balance.party) {
+      await accountingService.recalculatePartySalesStatus(req.user.id, balance.party);
+    }
     return success(res, {}, 'Opening balance deleted');
   } catch (err) { next(err); }
 };

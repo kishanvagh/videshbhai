@@ -164,6 +164,11 @@ const createSale = async (req, res, next) => {
       isOpeningBalance: Boolean(isOpeningBalance)
     });
 
+    // Recalculate party sales statuses (handles payable opening balance offset)
+    await accountingService.recalculatePartySalesStatus(req.user.id, partyId);
+    const refreshed = await Sale.findById(sale._id).select('status');
+    if (refreshed) sale.status = refreshed.status;
+
     // Populate party info
     await sale.populate('party', 'name country preferredCurrency');
 
@@ -254,8 +259,10 @@ const updateSale = async (req, res, next) => {
 
     await sale.save();
 
-    // Recalculate status in case sale amount changed
-    await accountingService.recalculateSaleStatus(sale._id);
+    // Recalculate party sales statuses in case sale amount changed
+    await accountingService.recalculatePartySalesStatus(req.user.id, sale.party);
+    const refreshed = await Sale.findById(sale._id).select('status');
+    if (refreshed) sale.status = refreshed.status;
     await sale.populate('party', 'name country preferredCurrency');
 
     await AuditLog.create({
@@ -320,6 +327,9 @@ const cancelSale = async (req, res, next) => {
       });
     }
 
+    // Re-distribute any payable opening balance offset across remaining active sales
+    await accountingService.recalculatePartySalesStatus(req.user.id, sale.party);
+
     await AuditLog.create({
       user: req.user.id,
       entityType: 'Sale',
@@ -345,6 +355,9 @@ const deleteSale = async (req, res, next) => {
     // Also reverse/delete associated allocations
     await PaymentAllocation.deleteMany({ sale: sale._id });
     await Sale.deleteOne({ _id: req.params.id });
+    if (sale.party) {
+      await accountingService.recalculatePartySalesStatus(req.user.id, sale.party);
+    }
     await AuditLog.create({ user: req.user.id, entityType: 'Sale', entityId: req.params.id, action: 'delete', before: sale.toObject(), ip: req.ip });
     return success(res, null, 'Sale deleted successfully');
   } catch (err) { next(err); }

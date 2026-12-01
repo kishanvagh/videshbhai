@@ -352,9 +352,14 @@ const getOutstandingByParty = async (req, res, next) => {
       status: { $in: ['active', 'partial'] }
     }).sort({ saleDate: 1 });
 
+    const { saleOffsets } = await accountingService.getPartyPayableOffsetsBatch(req.user.id, [partyId]);
+
     const results = [];
     for (const sale of unsettledSales) {
-      const outstanding = await accountingService.getSaleOutstanding(sale._id);
+      const outstanding = await accountingService.getSaleOutstanding(sale._id, saleOffsets[String(sale._id)] || 0);
+      if (outstanding.outstandingForeign <= 0.01 && outstanding.outstandingINR <= 0.01) {
+        continue;
+      }
       results.push({
         sale: {
           id: sale._id,

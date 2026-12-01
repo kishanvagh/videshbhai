@@ -84,16 +84,7 @@ const getOutstandingReport = async (req, res, next) => {
       .populate('party', 'name country')
       .sort({ saleDate: 1 });
 
-    const result = [];
-    for (const sale of sales) {
-      const outstanding = await accountingService.getSaleOutstanding(sale._id);
-      // Include invoices with any outstanding balance (foreign or INR)
-      if (outstanding.outstandingForeign > 0.01 || outstanding.outstandingINR > 0.01) {
-        result.push({ sale, outstanding });
-      }
-    }
-
-    // Also include opening balance receivables that have no linked sale
+    // Also fetch opening balance receivables that have no linked sale
     const obFilter = { user: req.user.id, balanceType: 'receivable' };
     if (req.query.party) obFilter.party = req.query.party;
     if (req.query.currency) obFilter.currency = req.query.currency;
@@ -102,7 +93,27 @@ const getOutstandingReport = async (req, res, next) => {
       .populate('party', 'name country')
       .sort({ effectiveDate: 1 });
 
+    const allPartyIds = [
+      ...sales.map(s => s.party?._id || s.party),
+      ...openingReceivables.map(ob => ob.party?._id || ob.party),
+    ].filter(Boolean);
+
+    const { saleOffsets, obOffsets } = await accountingService.getPartyPayableOffsetsBatch(req.user.id, allPartyIds);
+
+    const result = [];
+    for (const sale of sales) {
+      const outstanding = await accountingService.getSaleOutstanding(sale._id, saleOffsets[String(sale._id)] || 0);
+      // Include invoices with any outstanding balance (foreign or INR)
+      if (outstanding.outstandingForeign > 0.01 || outstanding.outstandingINR > 0.01) {
+        result.push({ sale, outstanding });
+      }
+    }
+
     for (const ob of openingReceivables) {
+      const obOffset = obOffsets[String(ob._id)] || 0;
+      const remainingAmount = Math.max(0, decimal.round2(decimal.subtract(ob.amount, obOffset)));
+      if (remainingAmount <= 0.01) continue;
+
       // Represent the opening balance as a synthetic invoice entry
       const isForeign = ob.currency && ob.currency !== 'INR';
       result.push({
@@ -115,12 +126,12 @@ const getOutstandingReport = async (req, res, next) => {
           saleAmountINR: isForeign ? 0 : ob.amount,
           saleAmountForeign: isForeign ? ob.amount : 0,
           foreignCurrency: ob.currency,
-          status: 'active',
+          status: obOffset > 0.01 ? 'partial' : 'active',
           isOpeningBalance: true,
         },
         outstanding: {
-          outstandingINR: isForeign ? 0 : ob.amount,
-          outstandingForeign: isForeign ? ob.amount : 0,
+          outstandingINR: isForeign ? 0 : remainingAmount,
+          outstandingForeign: isForeign ? remainingAmount : 0,
           foreignCurrency: ob.currency,
         }
       });
@@ -291,9 +302,14 @@ const exportCSV = async (req, res, next) => {
     } else if (type === 'outstanding') {
       const filter = { user: req.user.id, status: { $in: ['active', 'partial'] } };
       const sales = await Sale.find(filter).populate('party', 'name country');
+      const { saleOffsets } = await accountingService.getPartyPayableOffsetsBatch(
+        req.user.id,
+        sales.map(s => s.party?._id || s.party).filter(Boolean)
+      );
       headers = ['Invoice#', 'Date', 'Party', 'Country', 'Product', 'Sale INR', 'Sale Foreign', 'Currency', 'Outstanding INR', 'Outstanding Foreign', 'Status'];
       for (const s of sales) {
-        const out = await accountingService.getSaleOutstanding(s._id);
+        const out = await accountingService.getSaleOutstanding(s._id, saleOffsets[String(s._id)] || 0);
+        if (out.outstandingForeign <= 0.01 && out.outstandingINR <= 0.01) continue;
         rows.push([
           s.invoiceNumber, s.saleDate.toISOString().split('T')[0],
           s.party?.name, s.party?.country, s.productName,

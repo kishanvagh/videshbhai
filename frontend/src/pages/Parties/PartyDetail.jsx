@@ -132,8 +132,14 @@ export default function PartyDetail() {
                 <div key={bal.currency} className="card border-l-4 border-l-gold-400">
                   <div className="flex items-center justify-between mb-3">
                     <span className="text-sm font-semibold text-gray-600">{bal.currency} Account</span>
-                    <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${bal.outstanding > 0.01 ? 'bg-amber-100 text-amber-700' : 'bg-green-100 text-green-700'}`}>
-                      {bal.outstanding > 0.01 ? 'Outstanding' : 'Settled'}
+                    <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
+                      bal.payableDue > 0.01
+                        ? 'bg-red-100 text-red-700'
+                        : bal.outstanding > 0.01
+                          ? 'bg-amber-100 text-amber-700'
+                          : 'bg-green-100 text-green-700'
+                    }`}>
+                      {bal.payableDue > 0.01 ? 'Payable (You Owe)' : bal.outstanding > 0.01 ? 'Outstanding' : 'Settled'}
                     </span>
                   </div>
                   <div className="space-y-2 text-sm">
@@ -145,12 +151,27 @@ export default function PartyDetail() {
                       <span className="text-gray-500">Received</span>
                       <span className="font-semibold text-green-600">{formatCurrency(bal.totalAllocated, bal.currency)}</span>
                     </div>
-                    <div className="flex justify-between border-t pt-2">
-                      <span className="text-gray-700 font-medium">Outstanding</span>
-                      <span className={`font-bold ${bal.outstanding > 0.01 ? 'text-amber-600' : 'text-green-600'}`}>
-                        {formatCurrency(bal.outstanding, bal.currency)}
-                      </span>
-                    </div>
+                    {bal.payableOpening > 0.01 && (
+                      <div className="flex justify-between">
+                        <span className="text-gray-500">Payable Opening</span>
+                        <span className="font-semibold text-red-600">-{formatCurrency(bal.payableOpening, bal.currency)}</span>
+                      </div>
+                    )}
+                    {bal.payableDue > 0.01 ? (
+                      <div className="flex justify-between border-t pt-2">
+                        <span className="text-gray-700 font-medium">Payable Due (You Owe)</span>
+                        <span className="font-bold text-red-600">
+                          {formatCurrency(bal.payableDue, bal.currency)}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex justify-between border-t pt-2">
+                        <span className="text-gray-700 font-medium">Outstanding</span>
+                        <span className={`font-bold ${bal.outstanding > 0.01 ? 'text-amber-600' : 'text-green-600'}`}>
+                          {formatCurrency(bal.outstanding, bal.currency)}
+                        </span>
+                      </div>
+                    )}
                     {bal.advance > 0.01 && (
                       <div className="flex justify-between">
                         <span className="text-purple-600 text-xs">Advance Held</span>
@@ -227,8 +248,9 @@ export default function PartyDetail() {
                             {entry.credit > 0 ? formatCurrency(entry.credit, entry.currency) : '-'}
                           </td>
                           <td className="py-2 px-3 text-gray-500">{entry.currency}</td>
-                          <td className={`py-2 px-3 text-right font-semibold ${entry.balance > 0 ? 'text-amber-600' : 'text-green-600'}`}>
+                          <td className={`py-2 px-3 text-right font-semibold ${entry.balance > 0.01 ? 'text-amber-600' : entry.balance < -0.01 ? 'text-red-600' : 'text-green-600'}`}>
                             {formatCurrency(Math.abs(entry.balance), entry.currency)}
+                            {entry.balance < -0.01 && <span className="ml-1 text-[10px] font-normal">(Payable)</span>}
                           </td>
                           <td className="py-2 px-3 text-gray-400 text-xs">{entry.reference}</td>
                           <td className="py-2 px-3 text-center">

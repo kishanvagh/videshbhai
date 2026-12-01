@@ -1,30 +1,21 @@
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { 
-  Coins, 
-  Search, 
-  Filter, 
-  ArrowUpRight, 
-  Users
+import {
+  Coins,
+  ArrowUpRight
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import TopBar from '../../components/Layout/TopBar';
-import StatusBadge from '../../components/UI/StatusBadge';
-import EmptyState from '../../components/UI/EmptyState';
-import LoadingSpinner, { PageLoader } from '../../components/UI/LoadingSpinner';
-import { getDashboardSummary, getPartyTable, getCurrencyPositions } from '../../api/dashboard';
-import { formatCurrency, formatDate, COUNTRIES, CURRENCIES, getCurrencySymbol } from '../../utils/formatters';
+import { PageLoader } from '../../components/UI/LoadingSpinner';
+import { getDashboardSummary, getCurrencyPositions } from '../../api/dashboard';
+import { formatCurrency, getCurrencySymbol } from '../../utils/formatters';
 
 export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [summary, setSummary] = useState(null);
-  const [partyTable, setPartyTable] = useState([]);
   const [currencyPositions, setCurrencyPositions] = useState([]);
 
   // Filters
-  const [search, setSearch] = useState('');
-  const [countryFilter, setCountryFilter] = useState('');
-  const [currencyFilter, setCurrencyFilter] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
 
@@ -34,20 +25,13 @@ export default function Dashboard() {
       const params = {};
       if (startDate) params.startDate = startDate;
       if (endDate) params.endDate = endDate;
-      if (search) params.search = search;
-      if (countryFilter) params.country = countryFilter;
-      if (currencyFilter) params.currency = currencyFilter;
 
-      const [summaryRes, partyRes, fxRes] = await Promise.all([
+      const [summaryRes, fxRes] = await Promise.all([
         getDashboardSummary(params),
-        getPartyTable(params),
         getCurrencyPositions(),
       ]);
 
       setSummary(summaryRes.data.data || summaryRes.data || {});
-
-      const partyData = partyRes.data.data || partyRes.data || {};
-      setPartyTable(Array.isArray(partyData) ? partyData : partyData.rows || []);
 
       const fxData = fxRes.data.data || fxRes.data || {};
       setCurrencyPositions(Array.isArray(fxData) ? fxData : fxData.holdings || []);
@@ -61,12 +45,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchDashboardData();
-  }, [startDate, endDate, countryFilter, currencyFilter]);
-
-  const handleSearchSubmit = (e) => {
-    e.preventDefault();
-    fetchDashboardData();
-  };
+  }, [startDate, endDate]);
 
   if (loading && !summary) {
     return <PageLoader />;
@@ -142,149 +121,6 @@ export default function Dashboard() {
                 No foreign currency balances recorded yet.
               </div>
             )}
-          </div>
-        </div>
-
-        {/* Party Accounting Table */}
-        <div className="card">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
-            <div>
-              <h2 className="text-base font-bold text-slate-800 flex items-center gap-2">
-                <Users size={18} className="text-gold-500" />
-                Party Accounting Overview
-              </h2>
-              <p className="text-xs text-gray-400 mt-0.5">Summary of ledger balances per client and country</p>
-            </div>
-
-            {/* Filters */}
-            <div className="flex flex-wrap items-center gap-3">
-              <form onSubmit={handleSearchSubmit} className="relative">
-                <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-                <input
-                  type="text"
-                  placeholder="Search party..."
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  className="input pl-9 pr-3 py-1.5 text-xs w-48"
-                />
-              </form>
-
-              <select
-                value={countryFilter}
-                onChange={(e) => setCountryFilter(e.target.value)}
-                className="input py-1.5 text-xs w-36"
-              >
-                <option value="">All Countries</option>
-                {COUNTRIES.map((c) => (
-                  <option key={c} value={c}>{c}</option>
-                ))}
-              </select>
-
-              <select
-                value={currencyFilter}
-                onChange={(e) => setCurrencyFilter(e.target.value)}
-                className="input py-1.5 text-xs w-32"
-              >
-                <option value="">All Currencies</option>
-                {CURRENCIES.map((cur) => (
-                  <option key={cur} value={cur}>{cur}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Table */}
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-gray-50 border-y border-gray-100 text-xs font-semibold text-gray-500 uppercase tracking-wider">
-                <tr>
-                  <th className="py-3 px-4">Party</th>
-                  <th className="py-3 px-4">Country</th>
-                  <th className="py-3 px-4 text-right">Total Sales</th>
-                  <th className="py-3 px-4 text-right">Received</th>
-                  <th className="py-3 px-4 text-right">Outstanding</th>
-                  <th className="py-3 px-4 text-right">Est. Profit (USD)</th>
-                  <th className="py-3 px-4 text-center">Status</th>
-                  <th className="py-3 px-4">Last Activity</th>
-                  <th className="py-3 px-4 text-center">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                {partyTable && partyTable.length > 0 ? (
-                  partyTable.map((p) => {
-                    const partyId = p._id || p.partyId || p.party?._id;
-                    const name = p.name || p.party?.name || 'Unknown';
-                    const country = p.country || p.party?.country || '-';
-                    const cur = p.preferredCurrency || p.currency || 'USD';
-
-                    // Show sales / received / outstanding in the party's primary
-                    // currency (uses the per-currency balances from the API).
-                    const balances = p.balances || [];
-                    const primary = balances.find((b) => b.currency !== 'INR' && parseFloat(b.totalSales || 0) > 0)
-                      || balances.find((b) => b.currency === 'INR')
-                      || {};
-                    const dispCur = primary.currency || cur;
-                    const dispSales = primary.totalSales != null ? primary.totalSales : p.totalSalesINR;
-                    const dispReceived = primary.totalAllocated != null ? primary.totalAllocated : p.totalReceivedINR;
-                    const dispOutstanding = primary.outstanding != null ? primary.outstanding : p.outstandingINR;
-
-                    return (
-                      <tr key={partyId || name} className="hover:bg-gray-50/80 transition-colors">
-                        <td className="py-3 px-4 font-semibold text-slate-800">
-                          <Link to={`/parties/${partyId}`} className="hover:text-gold-600 transition-colors">
-                            {name}
-                          </Link>
-                        </td>
-                        <td className="py-3 px-4 text-gray-500 text-xs">{country}</td>
-                        <td className="py-3 px-4 text-right font-medium text-slate-700">
-                          {formatCurrency(dispSales, dispCur)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-medium text-green-600">
-                          {formatCurrency(dispReceived, dispCur)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-bold text-red-600">
-                          {formatCurrency(dispOutstanding, dispCur)}
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          <div className="font-medium text-slate-600">
-                            {formatCurrency(p.totalProfitUSD ?? (p.profitByCurrency?.USD?.profitForeign ?? 0), 'USD')}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <StatusBadge status={p.status || (p.outstanding > 0 ? 'partial' : 'settled')} />
-                        </td>
-                        <td className="py-3 px-4 text-xs text-gray-500">
-                          {formatDate(p.lastTransactionDate || p.updatedAt)}
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <Link
-                            to={`/parties/${partyId}`}
-                            className="text-xs text-gold-600 hover:text-gold-700 font-semibold px-2.5 py-1 bg-gold-50 hover:bg-gold-100 rounded-md transition-colors"
-                          >
-                            Ledger
-                          </Link>
-                        </td>
-                      </tr>
-                    );
-                  })
-                ) : (
-                  <tr>
-                    <td colSpan={9}>
-                      <EmptyState
-                        icon={Users}
-                        title="No parties found"
-                        description="Start by adding clients and recording transactions."
-                        action={
-                          <Link to="/parties" className="btn-primary text-xs py-1.5">
-                            Go to Parties
-                          </Link>
-                        }
-                      />
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
           </div>
         </div>
       </div>
