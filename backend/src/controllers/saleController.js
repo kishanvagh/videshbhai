@@ -55,6 +55,12 @@ const getSales = async (req, res, next) => {
       filter.foreignCurrency = req.query.currency;
     }
 
+    if (req.query.isAdvanceSale === 'true') {
+      filter.isAdvanceSale = true;
+    } else if (req.query.isAdvanceSale === 'false') {
+      filter.isAdvanceSale = { $ne: true };
+    }
+
     if (req.query.startDate || req.query.endDate) {
       filter.saleDate = {};
       if (req.query.startDate) filter.saleDate.$gte = new Date(req.query.startDate);
@@ -109,7 +115,9 @@ const createSale = async (req, res, next) => {
       estimatedProfitINR,
       estimatedProfitForeign,
       notes,
-      isOpeningBalance
+      isOpeningBalance,
+      isAdvanceSale,
+      advanceAmountToApply
     } = req.body;
 
     if (!partyId) {
@@ -145,6 +153,42 @@ const createSale = async (req, res, next) => {
       }
     }
 
+    // Validate advance payment sale if requested
+    const effectiveCurrency = foreignCurrency || party.preferredCurrency || 'USD';
+    const numericSaleForeign = saleAmountForeign ? decimal.round2(saleAmountForeign) : 0;
+    const isAdvSale = Boolean(isAdvanceSale);
+    let advancePlan = null;
+
+    if (isAdvSale) {
+      const adv = await accountingService.getPartyAvailableAdvance(req.user.id, partyId, effectiveCurrency);
+      const availableAdv = adv.availableInCurrency || 0;
+      if (availableAdv <= 0.001) {
+        return error(
+          res,
+          `No available advance balance in ${effectiveCurrency} for ${party.name}. Record an advance payment first in Payments.`,
+          400
+        );
+      }
+      const requestedApply = (advanceAmountToApply !== undefined && advanceAmountToApply !== null && advanceAmountToApply !== '')
+        ? decimal.round2(parseFloat(advanceAmountToApply) || 0)
+        : decimal.round2(Math.min(numericSaleForeign, availableAdv));
+
+      if (requestedApply <= 0) {
+        return error(res, 'Advance amount to apply must be greater than zero', 400);
+      }
+      if (requestedApply > availableAdv + 0.01) {
+        return error(
+          res,
+          `Advance amount (${requestedApply} ${effectiveCurrency}) exceeds available advance (${availableAdv} ${effectiveCurrency}).`,
+          400
+        );
+      }
+      if (requestedApply > numericSaleForeign + 0.01) {
+        return error(res, `Advance amount (${requestedApply}) cannot exceed sale price (${numericSaleForeign}).`, 400);
+      }
+      advancePlan = { requestedApply, receivePayments: adv.receivePayments };
+    }
+
     const sale = await Sale.create({
       user: req.user.id,
       party: partyId,
@@ -155,14 +199,47 @@ const createSale = async (req, res, next) => {
       quantity: quantity ? Number(quantity) : 1,
       saleAmountINR: decimal.round2(saleAmountINR || 0),
       homePriceCurrency: homePriceCurrency || 'INR',
-      saleAmountForeign: saleAmountForeign ? decimal.round2(saleAmountForeign) : 0,
-      foreignCurrency: foreignCurrency || party.preferredCurrency || 'USD',
+      saleAmountForeign: numericSaleForeign,
+      foreignCurrency: effectiveCurrency,
       estimatedProfitINR: estimatedProfitINR ? decimal.round2(estimatedProfitINR) : 0,
       estimatedProfitForeign: estimatedProfitForeign ? decimal.round2(estimatedProfitForeign) : 0,
       status: 'active',
       notes,
-      isOpeningBalance: Boolean(isOpeningBalance)
+      isOpeningBalance: Boolean(isOpeningBalance),
+      isAdvanceSale: isAdvSale,
+      advanceAppliedAmount: advancePlan ? advancePlan.requestedApply : 0
     });
+
+    // Apply advance payment allocations FIFO if Advance Payment Sale
+    if (advancePlan) {
+      let remainingToApply = advancePlan.requestedApply;
+      for (const entry of advancePlan.receivePayments) {
+        if (remainingToApply <= 0.001) break;
+        const allocAmt = decimal.round2(Math.min(entry.unallocated, remainingToApply));
+        if (allocAmt <= 0.001) continue;
+
+        const alloc = await PaymentAllocation.create({
+          user: req.user.id,
+          payment: entry.payment._id,
+          sale: sale._id,
+          allocatedAmount: allocAmt,
+          currency: effectiveCurrency,
+          allocationDate: sale.saleDate,
+          notes: `Advance sale settlement for ${sale.invoiceNumber}`
+        });
+
+        await AuditLog.create({
+          user: req.user.id,
+          entityType: 'PaymentAllocation',
+          entityId: alloc._id,
+          action: 'allocate',
+          after: alloc.toObject(),
+          ip: req.ip
+        });
+
+        remainingToApply = decimal.round2(decimal.subtract(remainingToApply, allocAmt));
+      }
+    }
 
     // Recalculate party sales statuses (handles payable opening balance offset)
     await accountingService.recalculatePartySalesStatus(req.user.id, partyId);

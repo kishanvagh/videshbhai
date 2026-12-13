@@ -55,8 +55,8 @@ export default function PartyForm({ party, onSuccess, defaultPartyType = 'sales'
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-      <div className="grid grid-cols-2 gap-4">
-        <div className="col-span-2">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="sm:col-span-2">
           <label className="label">Party Name *</label>
           <input {...register('name')} className="input" placeholder="ABC Jewelry Store" />
           {errors.name && <p className="text-red-500 text-xs mt-1">{errors.name.message}</p>}
@@ -73,7 +73,7 @@ export default function PartyForm({ party, onSuccess, defaultPartyType = 'sales'
             {CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}
           </select>
         </div>
-        <div className="col-span-2">
+        <div className="sm:col-span-2">
           <label className="label">Party Type *</label>
           <select {...register('partyType')} className="input">
             <option value="sales">Sales Party (Customer)</option>
@@ -89,20 +89,20 @@ export default function PartyForm({ party, onSuccess, defaultPartyType = 'sales'
           <input {...register('email')} type="email" className="input" placeholder="contact@example.com" />
           {errors.email && <p className="text-red-500 text-xs mt-1">{errors.email.message}</p>}
         </div>
-        <div>
+        <div className="sm:col-span-2">
           <label className="label">Phone</label>
           <input {...register('phone')} className="input" placeholder="+1 555-0000" />
         </div>
-        <div className="col-span-2">
+        <div className="sm:col-span-2">
           <label className="label">Address</label>
           <input {...register('address')} className="input" placeholder="123 Main St, City, Country" />
         </div>
-        <div className="col-span-2">
+        <div className="sm:col-span-2">
           <label className="label">Notes</label>
           <textarea {...register('notes')} className="input h-20 resize-none" placeholder="Additional notes..." />
         </div>
       </div>
-      <div className="flex gap-3 justify-end pt-2">
+      <div className="flex gap-3 justify-end pt-3 border-t border-slate-100">
         <button type="submit" disabled={loading} className="btn-primary">
           {loading ? 'Saving...' : party ? 'Update Party' : 'Create Party'}
         </button>

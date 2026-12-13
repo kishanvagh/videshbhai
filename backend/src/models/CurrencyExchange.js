@@ -75,6 +75,10 @@ const currencyExchangeSchema = new mongoose.Schema({
     enum: ['payment', 'opening_balance', 'external'],
     default: 'payment'
   },
+  isRateCut: {
+    type: Boolean,
+    default: true
+  },
   isReversed: {
     type: Boolean,
     default: false

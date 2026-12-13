@@ -3,6 +3,7 @@ const Sale = require('../models/Sale');
 const Payment = require('../models/Payment');
 const PaymentAllocation = require('../models/PaymentAllocation');
 const CurrencyExchange = require('../models/CurrencyExchange');
+const ExchangeINRPayment = require('../models/ExchangeINRPayment');
 const OpeningBalance = require('../models/OpeningBalance');
 const WalletAdjustment = require('../models/WalletAdjustment');
 const Party = require('../models/Party');
@@ -64,7 +65,7 @@ function computeDirectAllocatedForSale(sale, saleAllocations) {
  * @param {Array} openingBalances - opening balances for that party
  * @returns {{ saleOffsets: Object<string, number>, obOffsets: Object<string, number>, remainingPayableByCurrency: Object<string, number> }}
  */
-function computePartyPayableOffsets(sales, allocations, openingBalances) {
+function computePartyPayableOffsets(sales, allocations, openingBalances, payments = []) {
   const saleOffsets = {};
   const obOffsets = {};
   const remainingPayableByCurrency = {};
@@ -81,6 +82,43 @@ function computePartyPayableOffsets(sales, allocations, openingBalances) {
     return { saleOffsets, obOffsets, remainingPayableByCurrency };
   }
 
+  // Compute how much of payable OB has already been paid back via 'give' payments
+  // (after accounting for any unallocated 'receive' payment advances).
+  const allocByPayment = {};
+  (allocations || []).forEach((a) => {
+    const pid = String(a.payment);
+    allocByPayment[pid] = decimal.add(allocByPayment[pid] || 0, a.allocatedAmount);
+  });
+
+  const rawAdvanceByCurr = {};
+  const giveByCurr = {};
+  const obDirectPaidById = {};
+
+  (payments || []).forEach((p) => {
+    if (p.direction === 'give') {
+      giveByCurr[p.currency] = decimal.add(giveByCurr[p.currency] || 0, p.amountReceived || 0);
+      return;
+    }
+    const saleUsed = allocByPayment[String(p._id)] || 0;
+    const obUsed = (p.openingBalanceAllocations || []).reduce((s, oa) => decimal.add(s, oa.allocatedAmount || 0), 0);
+    const unalloc = Math.max(0, decimal.subtract(p.amountReceived || 0, decimal.add(saleUsed, obUsed)));
+    if (unalloc > 0.001) {
+      rawAdvanceByCurr[p.currency] = decimal.add(rawAdvanceByCurr[p.currency] || 0, unalloc);
+    }
+    (p.openingBalanceAllocations || []).forEach((oa) => {
+      const obid = String(oa.openingBalance);
+      const settled = oa.settlementAmountInOBCurrency || oa.allocatedAmount || 0;
+      obDirectPaidById[obid] = decimal.add(obDirectPaidById[obid] || 0, settled);
+    });
+  });
+
+  for (const curr of payableCurrencies) {
+    const giveTotal = giveByCurr[curr] || 0;
+    const rawAdv = rawAdvanceByCurr[curr] || 0;
+    const giveAppliedToPayable = Math.max(0, decimal.subtract(giveTotal, rawAdv));
+    payableByCurrency[curr] = Math.max(0, decimal.subtract(payableByCurrency[curr], giveAppliedToPayable));
+  }
+
   const allocsBySale = {};
   (allocations || []).forEach((a) => {
     const sid = String(a.sale);
@@ -88,19 +126,23 @@ function computePartyPayableOffsets(sales, allocations, openingBalances) {
     allocsBySale[sid].push(a);
   });
 
-  // Group debits (receivable OBs + unpaid portion of sales) by currency
+  // Group debits (unpaid receivable OBs + unpaid portion of sales) by currency
   const debitsByCurrency = {};
   payableCurrencies.forEach((curr) => { debitsByCurrency[curr] = []; });
 
   (openingBalances || []).forEach((ob) => {
     if (ob.balanceType === 'receivable' && ob.amount > 0 && debitsByCurrency[ob.currency]) {
-      debitsByCurrency[ob.currency].push({
-        kind: 'ob',
-        id: String(ob._id),
-        date: ob.effectiveDate || ob.createdAt || 0,
-        createdAt: ob.createdAt || 0,
-        amount: decimal.round2(ob.amount),
-      });
+      const directPaid = obDirectPaidById[String(ob._id)] || 0;
+      const unpaidOb = Math.max(0, decimal.round2(decimal.subtract(ob.amount, directPaid)));
+      if (unpaidOb > 0) {
+        debitsByCurrency[ob.currency].push({
+          kind: 'ob',
+          id: String(ob._id),
+          date: ob.effectiveDate || ob.createdAt || 0,
+          createdAt: ob.createdAt || 0,
+          amount: unpaidOb,
+        });
+      }
     }
   });
 
@@ -186,19 +228,26 @@ async function getPartyPayableOffsetsBatch(userId, partyIds) {
     id => new mongoose.Types.ObjectId(id)
   );
 
-  const [sales, receivableObs] = await Promise.all([
+  const [sales, receivableObs, partyPayments] = await Promise.all([
     Sale.find({ user: userObjectId, party: { $in: partiesWithPayableIds }, status: { $ne: 'cancelled' } }),
     OpeningBalance.find({ user: userObjectId, party: { $in: partiesWithPayableIds }, balanceType: 'receivable' }),
+    Payment.find({ user: userObjectId, party: { $in: partiesWithPayableIds }, isReversed: false }),
   ]);
 
   const saleIds = sales.map(s => s._id);
-  const allocations = saleIds.length
-    ? await PaymentAllocation.find({ user: userObjectId, sale: { $in: saleIds }, isReversed: false })
+  const paymentIds = partyPayments.map(p => p._id);
+  const allocations = (saleIds.length || paymentIds.length)
+    ? await PaymentAllocation.find({
+        user: userObjectId,
+        $or: [{ sale: { $in: saleIds } }, { payment: { $in: paymentIds } }],
+        isReversed: false
+      })
     : [];
 
   const salesByParty = {};
   const obsByParty = {};
   const allocsByParty = {};
+  const paymentsByParty = {};
   const saleToParty = {};
 
   partiesWithPayableIds.forEach(pid => {
@@ -206,12 +255,17 @@ async function getPartyPayableOffsetsBatch(userId, partyIds) {
     salesByParty[k] = [];
     obsByParty[k] = [];
     allocsByParty[k] = [];
+    paymentsByParty[k] = [];
   });
 
   sales.forEach(s => {
     const k = String(s.party);
     saleToParty[String(s._id)] = k;
     if (salesByParty[k]) salesByParty[k].push(s);
+  });
+  partyPayments.forEach(p => {
+    const k = String(p.party);
+    if (paymentsByParty[k]) paymentsByParty[k].push(p);
   });
   payableObs.forEach(ob => {
     const k = String(ob.party);
@@ -232,7 +286,7 @@ async function getPartyPayableOffsetsBatch(userId, partyIds) {
 
   for (const pid of partiesWithPayableIds) {
     const k = String(pid);
-    const res = computePartyPayableOffsets(salesByParty[k], allocsByParty[k], obsByParty[k]);
+    const res = computePartyPayableOffsets(salesByParty[k], allocsByParty[k], obsByParty[k], paymentsByParty[k]);
     Object.assign(saleOffsets, res.saleOffsets);
     Object.assign(obOffsets, res.obOffsets);
     remainingByParty[k] = res.remainingPayableByCurrency;
@@ -430,30 +484,82 @@ async function computePartyBalances(sales, payments, allocations, openingBalance
   });
 
   // Calculate unallocated payment amount (advance) per currency
-  const advanceByCurrency = {};
+  // Incoming ('receive') payments add to advance only for portions NOT allocated to sales or opening balances;
+  // Outgoing ('give') payments first return advance, and any excess reduces payable opening balances.
+  const rawAdvanceByCurrency = {};
+  const returnedTotalByCurrency = {};
   for (const curr of currencySet) {
-    advanceByCurrency[curr] = 0;
+    rawAdvanceByCurrency[curr] = 0;
+    returnedTotalByCurrency[curr] = 0;
   }
 
   for (const payment of payments) {
+    if (payment.direction === 'give') {
+      returnedTotalByCurrency[payment.currency] = decimal.add(
+        returnedTotalByCurrency[payment.currency] || 0,
+        payment.amountReceived
+      );
+      continue;
+    }
     const paymentAllocs = allocations.filter(a => a.payment.toString() === payment._id.toString());
-    const totalAllocatedFromPayment = paymentAllocs.reduce((sum, a) => decimal.add(sum, a.allocatedAmount), 0);
+    const saleAllocatedFromPayment = paymentAllocs.reduce((sum, a) => decimal.add(sum, a.allocatedAmount), 0);
+    const obAllocatedFromPayment = (payment.openingBalanceAllocations || []).reduce(
+      (sum, oa) => decimal.add(sum, oa.allocatedAmount || 0),
+      0
+    );
+    const totalAllocatedFromPayment = decimal.add(saleAllocatedFromPayment, obAllocatedFromPayment);
     const unallocated = Math.max(0, decimal.subtract(payment.amountReceived, totalAllocatedFromPayment));
     if (unallocated > 0.001) {
-      advanceByCurrency[payment.currency] = decimal.add(advanceByCurrency[payment.currency] || 0, unallocated);
+      rawAdvanceByCurrency[payment.currency] = decimal.add(rawAdvanceByCurrency[payment.currency] || 0, unallocated);
     }
   }
 
+  const advanceByCurrency = {};
+  const giveAppliedToAdvanceByCurrency = {};
+  const giveAppliedToPayableByCurrency = {};
+  for (const curr of currencySet) {
+    const rawAdv = rawAdvanceByCurrency[curr] || 0;
+    const giveTot = returnedTotalByCurrency[curr] || 0;
+    const toAdv = Math.min(rawAdv, giveTot);
+    const toPayable = Math.max(0, decimal.subtract(giveTot, toAdv));
+    giveAppliedToAdvanceByCurrency[curr] = toAdv;
+    giveAppliedToPayableByCurrency[curr] = toPayable;
+    advanceByCurrency[curr] = Math.max(0, decimal.subtract(rawAdv, toAdv));
+  }
+
   const resultByCurrency = {};
+  const breakdownByCurrency = {};
   for (const curr of currencySet) {
     resultByCurrency[curr] = {
       currency: curr,
       totalSales: 0,
       totalAllocated: 0,
       outstanding: 0,
-      advance: decimal.round2(advanceByCurrency[curr] || 0)
+      advance: decimal.round2(advanceByCurrency[curr] || 0),
+      returnedAdvance: decimal.round2(returnedTotalByCurrency[curr] || 0)
     };
+    breakdownByCurrency[curr] = {};
   }
+
+  const addBreakdown = (targetCurr, sourceCurr, paidAmt, settledAmt) => {
+    if (!breakdownByCurrency[targetCurr]) breakdownByCurrency[targetCurr] = {};
+    if (!breakdownByCurrency[targetCurr][sourceCurr]) {
+      breakdownByCurrency[targetCurr][sourceCurr] = {
+        currency: sourceCurr,
+        paidAmount: 0,
+        settledAmount: 0,
+        isCrossCurrency: sourceCurr !== targetCurr
+      };
+    }
+    breakdownByCurrency[targetCurr][sourceCurr].paidAmount = decimal.add(
+      breakdownByCurrency[targetCurr][sourceCurr].paidAmount,
+      paidAmt
+    );
+    breakdownByCurrency[targetCurr][sourceCurr].settledAmount = decimal.add(
+      breakdownByCurrency[targetCurr][sourceCurr].settledAmount,
+      settledAmt
+    );
+  };
 
   for (const sale of sales) {
     const isForeign = sale.foreignCurrency && sale.foreignCurrency !== 'INR' && sale.saleAmountForeign > 0;
@@ -465,8 +571,10 @@ async function computePartyBalances(sales, payments, allocations, openingBalance
       for (const a of saleAllocations) {
         if (a.currency === curr) {
           allocForThisSale = decimal.add(allocForThisSale, a.allocatedAmount);
+          addBreakdown(curr, curr, a.allocatedAmount, a.allocatedAmount);
         } else if (a.isCrossCurrency && a.settlementAmountInSaleCurrency) {
           allocForThisSale = decimal.add(allocForThisSale, a.settlementAmountInSaleCurrency);
+          addBreakdown(curr, a.currency, a.allocatedAmount, a.settlementAmountInSaleCurrency);
         }
       }
       resultByCurrency[curr].totalSales = decimal.add(resultByCurrency[curr].totalSales, sale.saleAmountForeign);
@@ -476,8 +584,10 @@ async function computePartyBalances(sales, payments, allocations, openingBalance
       for (const a of saleAllocations) {
         if (a.currency === 'INR') {
           allocForThisSale = decimal.add(allocForThisSale, a.allocatedAmount);
+          addBreakdown('INR', 'INR', a.allocatedAmount, a.allocatedAmount);
         } else if (a.settlementAmountInSaleCurrency) {
           allocForThisSale = decimal.add(allocForThisSale, a.settlementAmountInSaleCurrency);
+          addBreakdown('INR', a.currency, a.allocatedAmount, a.settlementAmountInSaleCurrency);
         }
       }
       resultByCurrency['INR'].totalSales = decimal.add(resultByCurrency['INR'].totalSales, sale.saleAmountINR);
@@ -485,9 +595,30 @@ async function computePartyBalances(sales, payments, allocations, openingBalance
     }
   }
 
+  const obById = {};
+  (openingBalances || []).forEach(ob => { obById[String(ob._id)] = ob; });
+
+  // Apply payments that directly settled receivable Opening Balances
+  for (const payment of payments) {
+    if (payment.direction === 'give') continue;
+    for (const oa of (payment.openingBalanceAllocations || [])) {
+      const ob = obById[String(oa.openingBalance)];
+      const targetCurr = oa.currency || ob?.currency || payment.currency;
+      const settled = oa.settlementAmountInOBCurrency || oa.allocatedAmount || 0;
+      if (!resultByCurrency[targetCurr]) {
+        resultByCurrency[targetCurr] = { currency: targetCurr, totalSales: 0, totalAllocated: 0, outstanding: 0, advance: 0, returnedAdvance: 0 };
+        breakdownByCurrency[targetCurr] = {};
+      }
+      resultByCurrency[targetCurr].totalAllocated = decimal.add(resultByCurrency[targetCurr].totalAllocated, settled);
+      addBreakdown(targetCurr, payment.currency, oa.allocatedAmount || 0, settled);
+    }
+  }
+
   const payableByCurrency = {};
+  const cashHeldByCurrency = {};
   for (const curr of currencySet) {
     payableByCurrency[curr] = 0;
+    cashHeldByCurrency[curr] = 0;
   }
 
   // Apply opening balances:
@@ -497,8 +628,10 @@ async function computePartyBalances(sales, payments, allocations, openingBalance
   for (const ob of openingBalances) {
     const curr = ob.currency;
     if (!resultByCurrency[curr]) {
-      resultByCurrency[curr] = { currency: curr, totalSales: 0, totalAllocated: 0, outstanding: 0, advance: 0 };
+      resultByCurrency[curr] = { currency: curr, totalSales: 0, totalAllocated: 0, outstanding: 0, advance: 0, returnedAdvance: 0 };
       payableByCurrency[curr] = 0;
+      cashHeldByCurrency[curr] = 0;
+      breakdownByCurrency[curr] = {};
     }
     if (ob.balanceType === 'receivable') {
       // Party owes us this amount — adds to outstanding
@@ -509,21 +642,41 @@ async function computePartyBalances(sales, payments, allocations, openingBalance
     } else {
       // 'cash_held' — pre-existing credit, reduces outstanding
       resultByCurrency[curr].totalAllocated = decimal.add(resultByCurrency[curr].totalAllocated, ob.amount);
+      cashHeldByCurrency[curr] = decimal.add(cashHeldByCurrency[curr] || 0, ob.amount);
     }
   }
 
   return Object.values(resultByCurrency).map(item => {
     item.totalSales = decimal.round2(item.totalSales);
     item.totalAllocated = decimal.round2(item.totalAllocated);
-    const payableOpening = decimal.round2(payableByCurrency[item.currency] || 0);
+    const rawPayableOpening = decimal.round2(payableByCurrency[item.currency] || 0);
+    const giveToPayable = decimal.round2(giveAppliedToPayableByCurrency[item.currency] || 0);
+    const payableAfterGive = Math.max(0, decimal.round2(decimal.subtract(rawPayableOpening, giveToPayable)));
+
     const netBeforePayable = decimal.subtract(item.totalSales, item.totalAllocated);
     const payableOffset = netBeforePayable > 0
-      ? decimal.round2(Math.min(netBeforePayable, payableOpening))
+      ? decimal.round2(Math.min(netBeforePayable, payableAfterGive))
       : 0;
-    item.payableOpening = payableOpening;
+
+    // If party has cash_held OB exceeding totalSales and no advance yet, treat excess cash_held as available credit/advance
+    const cashHeld = cashHeldByCurrency[item.currency] || 0;
+    if (netBeforePayable < 0 && cashHeld > 0) {
+      const excessCashHeld = Math.min(cashHeld, Math.abs(netBeforePayable));
+      const remainingGiveForCash = Math.max(0, decimal.subtract(giveToPayable, rawPayableOpening));
+      item.advance = decimal.round2(decimal.add(item.advance, Math.max(0, decimal.subtract(excessCashHeld, remainingGiveForCash))));
+    }
+
+    item.payableOpening = rawPayableOpening;
+    item.payablePaid = decimal.round2(Math.min(rawPayableOpening, giveToPayable));
     item.payableOffset = payableOffset;
-    item.payableDue = Math.max(0, decimal.round2(decimal.subtract(payableOpening, payableOffset)));
+    item.payableDue = Math.max(0, decimal.round2(decimal.subtract(payableAfterGive, payableOffset)));
     item.outstanding = Math.max(0, decimal.round2(decimal.subtract(netBeforePayable, payableOffset)));
+    item.receivedBreakdown = Object.values(breakdownByCurrency[item.currency] || {}).map(b => ({
+      currency: b.currency,
+      paidAmount: decimal.round2(b.paidAmount),
+      settledAmount: decimal.round2(b.settledAmount),
+      isCrossCurrency: b.isCrossCurrency
+    }));
     return item;
   });
 }
@@ -677,16 +830,21 @@ async function getCurrencyHoldings(userId, currency = null) {
   const userObjectId = new mongoose.Types.ObjectId(userId);
   const foreignCurrencies = currency ? [String(currency).toUpperCase()] : ['USD', 'AUD', 'EUR', 'GBP', 'CAD', 'SGD', 'AED', 'OTHER'];
 
-  // All 4 aggregations run in PARALLEL for maximum speed
-  const [adjustmentAgg, paymentAgg, openingAgg, exchangeAgg] = await Promise.all([
+  // All 5 aggregations run in PARALLEL for maximum speed
+  const [adjustmentAgg, paymentReceiveAgg, paymentGiveAgg, openingAgg, exchangeAgg] = await Promise.all([
     // Manual wallet adjustments per currency
     WalletAdjustment.aggregate([
       { $match: { user: userObjectId } },
       { $group: { _id: '$currency', total: { $sum: '$amount' } } }
     ]),
-    // Total payments received per currency
+    // Total incoming ('receive') payments per currency
     Payment.aggregate([
-      { $match: { user: userObjectId, isReversed: false } },
+      { $match: { user: userObjectId, isReversed: false, direction: { $ne: 'give' } } },
+      { $group: { _id: '$currency', total: { $sum: '$amountReceived' } } }
+    ]),
+    // Total outgoing ('give') payments per currency (to exchange parties or sales advance refunds)
+    Payment.aggregate([
+      { $match: { user: userObjectId, isReversed: false, direction: 'give' } },
       { $group: { _id: '$currency', total: { $sum: '$amountReceived' } } }
     ]),
     // Opening cash_held balances per currency
@@ -694,7 +852,7 @@ async function getCurrencyHoldings(userId, currency = null) {
       { $match: { user: userObjectId, balanceType: 'cash_held' } },
       { $group: { _id: '$currency', total: { $sum: '$amount' } } }
     ]),
-    // Currency exchanges out of each source currency
+    // Rate-cuts (informational committed amounts — does NOT deduct from wallet!)
     CurrencyExchange.aggregate([
       { $match: { user: userObjectId, isReversed: false } },
       {
@@ -712,7 +870,10 @@ async function getCurrencyHoldings(userId, currency = null) {
   adjustmentAgg.forEach(g => { adjustments[g._id] = g.total; });
 
   const paymentsReceived = {};
-  paymentAgg.forEach(g => { paymentsReceived[g._id] = g.total; });
+  paymentReceiveAgg.forEach(g => { paymentsReceived[g._id] = g.total; });
+
+  const paymentsGiven = {};
+  paymentGiveAgg.forEach(g => { paymentsGiven[g._id] = g.total; });
 
   const openingCash = {};
   openingAgg.forEach(g => { openingCash[g._id] = g.total; });
@@ -723,21 +884,26 @@ async function getCurrencyHoldings(userId, currency = null) {
   const results = foreignCurrencies.map((curr) => {
     const ex = exchangeTotals[curr] || {};
     const totalPaymentsReceived = paymentsReceived[curr] || 0;
+    const totalPaymentsGiven = paymentsGiven[curr] || 0;
     const openingCashHeld = openingCash[curr] || 0;
     const adjustment = adjustments[curr] || 0;
     const totalReceived = decimal.add(decimal.add(totalPaymentsReceived, openingCashHeld), adjustment);
-    const totalExchanged = ex.totalExchanged || 0;
+    const totalRateCut = ex.totalExchanged || 0;
     const grossINRFromExchanges = ex.totalGrossINR || 0;
     const netINRFromExchanges = ex.totalNetINR || 0;
-    const currentHolding = decimal.round2(Math.max(0, decimal.subtract(totalReceived, totalExchanged)));
+    // Wallet balance only decreases when currency is actually GIVEN via Give Payment (not on Rate-Cut)
+    const currentHolding = decimal.round2(Math.max(0, decimal.subtract(totalReceived, totalPaymentsGiven)));
 
     return {
       currency: curr,
       totalPaymentsReceived: decimal.round2(totalPaymentsReceived),
+      totalPaymentsGiven: decimal.round2(totalPaymentsGiven),
       openingCashHeld: decimal.round2(openingCashHeld),
       manualAdjustment: decimal.round2(adjustment),
       totalReceived: decimal.round2(totalReceived),
-      totalExchanged: decimal.round2(totalExchanged),
+      totalGiven: decimal.round2(totalPaymentsGiven),
+      totalExchanged: decimal.round2(totalPaymentsGiven),
+      totalRateCut: decimal.round2(totalRateCut),
       grossINRFromExchanges: decimal.round2(grossINRFromExchanges),
       netINRFromExchanges: decimal.round2(netINRFromExchanges),
       currentHolding
@@ -750,8 +916,7 @@ async function getCurrencyHoldings(userId, currency = null) {
 /**
  * Get the full currency wallet for a user.
  * Any payment received from any party in any currency (including INR) is added
- * to the wallet and is available for currency exchange.
- * Uses Promise.all to run all aggregations in PARALLEL for much faster loading.
+ * to the wallet; any Give Payment subtracts from the wallet.
  * @param {string|ObjectId} userId
  * @returns {Promise<Array>}
  */
@@ -761,14 +926,19 @@ async function getWalletBalances(userId) {
   // Run getCurrencyHoldings and all INR aggregations in PARALLEL (not sequential)
   const [
     holdings,
-    inrPaymentAgg,
+    inrPaymentReceiveAgg,
+    inrPaymentGiveAgg,
     inrOpeningAgg,
     inrFromExchangesAgg,
     inrAdjustmentAgg,
   ] = await Promise.all([
     getCurrencyHoldings(userId),
     Payment.aggregate([
-      { $match: { user: userObjectId, currency: 'INR', isReversed: false } },
+      { $match: { user: userObjectId, currency: 'INR', isReversed: false, direction: { $ne: 'give' } } },
+      { $group: { _id: null, total: { $sum: '$amountReceived' } } }
+    ]),
+    Payment.aggregate([
+      { $match: { user: userObjectId, currency: 'INR', isReversed: false, direction: 'give' } },
       { $group: { _id: null, total: { $sum: '$amountReceived' } } }
     ]),
     OpeningBalance.aggregate([
@@ -780,9 +950,8 @@ async function getWalletBalances(userId) {
       {
         $group: {
           _id: null,
-          received: { $sum: '$inrReceivedAmount' },
-          pending: { $sum: '$inrPendingAmount' },
-          gross: { $sum: '$netINRReceived' }
+          totalNetINR: { $sum: '$netINRReceived' },
+          legacyReceived: { $sum: '$inrReceivedAmount' }
         }
       }
     ]),
@@ -792,30 +961,32 @@ async function getWalletBalances(userId) {
     ]),
   ]);
 
-  const inrPaymentsReceived = inrPaymentAgg.length > 0 ? inrPaymentAgg[0].total : 0;
+  const inrPaymentsReceived = inrPaymentReceiveAgg.length > 0 ? inrPaymentReceiveAgg[0].total : 0;
+  const inrPaymentsGiven = inrPaymentGiveAgg.length > 0 ? inrPaymentGiveAgg[0].total : 0;
   const inrOpeningCashHeld = inrOpeningAgg.length > 0 ? inrOpeningAgg[0].total : 0;
-  // Only the INR actually received from the exchange party counts towards the INR wallet.
-  // Pending/due amounts (e.g. party paid only 50%) are tracked separately.
-  const inrReceivedFromExchanges = inrFromExchangesAgg.length > 0 ? inrFromExchangesAgg[0].received : 0;
-  const inrPendingFromExchanges = inrFromExchangesAgg.length > 0 ? inrFromExchangesAgg[0].pending : 0;
+  const totalRateCutINR = inrFromExchangesAgg.length > 0 ? inrFromExchangesAgg[0].totalNetINR : 0;
   const inrAdjustment = inrAdjustmentAgg.length > 0 ? inrAdjustmentAgg[0].total : 0;
 
   const inrTotalReceived = decimal.add(
-    decimal.add(decimal.add(inrPaymentsReceived, inrOpeningCashHeld), inrReceivedFromExchanges),
+    decimal.add(inrPaymentsReceived, inrOpeningCashHeld),
     inrAdjustment
   );
+  const inrCurrentHolding = Math.max(0, decimal.subtract(inrTotalReceived, inrPaymentsGiven));
 
   holdings.push({
     currency: 'INR',
     totalPaymentsReceived: decimal.round2(inrPaymentsReceived),
+    totalPaymentsGiven: decimal.round2(inrPaymentsGiven),
     openingCashHeld: decimal.round2(inrOpeningCashHeld),
     manualAdjustment: decimal.round2(inrAdjustment),
     totalReceived: decimal.round2(inrTotalReceived),
+    totalGiven: decimal.round2(inrPaymentsGiven),
     totalExchanged: 0,
-    grossINRFromExchanges: decimal.round2(inrReceivedFromExchanges),
-    netINRFromExchanges: decimal.round2(inrReceivedFromExchanges),
-    pendingFromExchanges: decimal.round2(inrPendingFromExchanges),
-    currentHolding: decimal.round2(inrTotalReceived)
+    totalRateCut: decimal.round2(totalRateCutINR),
+    grossINRFromExchanges: decimal.round2(inrPaymentsReceived),
+    netINRFromExchanges: decimal.round2(inrPaymentsReceived),
+    pendingFromExchanges: decimal.round2(Math.max(0, decimal.subtract(totalRateCutINR, inrPaymentsReceived))),
+    currentHolding: decimal.round2(inrCurrentHolding)
   });
 
   return holdings;
@@ -842,7 +1013,7 @@ async function getDashboardSummary(userId, filters = {}) {
   }
 
   // Build payment filter (may differ from matchFilter if date range applies to paymentDate)
-  const paymentFilter = { user: userObjectId, isReversed: false };
+  const paymentFilter = { user: userObjectId, isReversed: false, direction: { $ne: 'give' } };
   if (filters.startDate || filters.endDate) {
     paymentFilter.paymentDate = {};
     if (filters.startDate) paymentFilter.paymentDate.$gte = new Date(filters.startDate);
@@ -1035,6 +1206,429 @@ async function getDashboardSummary(userId, filters = {}) {
   };
 }
 
+/**
+ * Compute available (unallocated & unreturned) advance balance for a sales party.
+ * @param {string|ObjectId} userId
+ * @param {string|ObjectId} partyId
+ * @param {string|null} currency - optional currency filter
+ * @returns {Promise<{ byCurrency: Object<string, number>, receivePayments: Array }>}
+ */
+async function getPartyAvailableAdvance(userId, partyId, currency = null) {
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  const partyObjectId = new mongoose.Types.ObjectId(partyId);
+
+  const payFilter = { user: userObjectId, party: partyObjectId, isReversed: false };
+  if (currency) payFilter.currency = currency;
+
+  const [payments, balances] = await Promise.all([
+    Payment.find(payFilter).sort({ paymentDate: 1, createdAt: 1 }),
+    getPartyBalances(userId, partyId),
+  ]);
+  const receivePayments = payments.filter(p => !p.direction || p.direction === 'receive');
+  const givePayments = payments.filter(p => p.direction === 'give');
+
+  const receiveIds = receivePayments.map(p => p._id);
+  const allocations = receiveIds.length
+    ? await PaymentAllocation.find({ user: userObjectId, payment: { $in: receiveIds }, isReversed: false })
+    : [];
+
+  const allocByPayment = {};
+  allocations.forEach(a => {
+    const pid = String(a.payment);
+    allocByPayment[pid] = decimal.add(allocByPayment[pid] || 0, a.allocatedAmount);
+  });
+
+  const rawByCurrency = {};
+  const enrichedReceive = [];
+  for (const p of receivePayments) {
+    const saleUsed = allocByPayment[String(p._id)] || 0;
+    const obUsed = (p.openingBalanceAllocations || []).reduce((s, oa) => decimal.add(s, oa.allocatedAmount || 0), 0);
+    const used = decimal.add(saleUsed, obUsed);
+    const unalloc = Math.max(0, decimal.round2(decimal.subtract(p.amountReceived, used)));
+    if (unalloc > 0.001) {
+      rawByCurrency[p.currency] = decimal.add(rawByCurrency[p.currency] || 0, unalloc);
+      enrichedReceive.push({ payment: p, unallocated: unalloc });
+    }
+  }
+
+  const returnedByCurrency = {};
+  for (const p of givePayments) {
+    returnedByCurrency[p.currency] = decimal.add(returnedByCurrency[p.currency] || 0, p.amountReceived);
+  }
+
+  const byCurrency = {};
+  const payableByCurrency = {};
+  const totalGiveableByCurrency = {};
+  (balances || []).forEach(b => {
+    byCurrency[b.currency] = b.advance || 0;
+    payableByCurrency[b.currency] = b.payableDue || 0;
+    totalGiveableByCurrency[b.currency] = decimal.round2(decimal.add(b.advance || 0, b.payableDue || 0));
+  });
+
+  return {
+    byCurrency,
+    payableByCurrency,
+    totalGiveableByCurrency,
+    availableInCurrency: currency ? (byCurrency[currency] || 0) : null,
+    payableInCurrency: currency ? (payableByCurrency[currency] || 0) : null,
+    totalGiveableInCurrency: currency ? (totalGiveableByCurrency[currency] || 0) : null,
+    receivePayments: enrichedReceive,
+  };
+}
+
+/**
+ * Compute Exchange Party dues from Rate-Cuts and Give/Receive Payments:
+ * - Currency Given Due (per foreign currency): Rate-Cut currency decided - Currency given via Give Payment
+ * - INR Receive Due (in INR): Rate-Cut net INR decided - INR received via Receive Payment
+ * @param {string|ObjectId} userId
+ * @param {Object|string|ObjectId} partyOrId
+ */
+async function getExchangePartyDues(userId, partyOrId) {
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  const party = (partyOrId && typeof partyOrId === 'object' && partyOrId.name)
+    ? partyOrId
+    : await Party.findOne({ _id: partyOrId, user: userObjectId });
+
+  if (!party) {
+    return {
+      currencyGivenDue: [],
+      inrReceiveDue: { totalDecidedINR: 0, totalReceivedINR: 0, dueINR: 0, excessReceivedINR: 0 },
+      totalRateCuts: 0
+    };
+  }
+
+  const partyObjectId = party._id;
+
+  const [rateCuts, payments, openingBalances] = await Promise.all([
+    CurrencyExchange.find({
+      user: userObjectId,
+      isReversed: false,
+      $or: [
+        { party: partyObjectId },
+        { exchangePartyName: new RegExp(`^${party.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+      ]
+    }).sort({ exchangeDate: 1, createdAt: 1 }),
+    Payment.find({
+      user: userObjectId,
+      party: partyObjectId,
+      isReversed: false
+    }).sort({ paymentDate: 1, createdAt: 1 }),
+    OpeningBalance.find({
+      user: userObjectId,
+      party: partyObjectId
+    }),
+  ]);
+
+  const rateCutIds = rateCuts.map(r => r._id);
+  const legacyInrPayments = rateCutIds.length
+    ? await ExchangeINRPayment.find({ user: userObjectId, exchange: { $in: rateCutIds } })
+    : [];
+
+  return computeExchangePartyDuesFromDocs(rateCuts, payments, openingBalances, legacyInrPayments);
+}
+
+function computeExchangePartyDuesFromDocs(rateCuts, payments, openingBalances = [], legacyInrPayments = []) {
+  const decidedByCurr = {};
+  const givenByCurr = {};
+  let totalDecidedINR = 0;
+  let totalReceivedINR = 0;
+
+  for (const rc of rateCuts) {
+    const curr = rc.foreignCurrency || 'USD';
+    decidedByCurr[curr] = decimal.add(decidedByCurr[curr] || 0, rc.foreignAmountExchanged || 0);
+    totalDecidedINR = decimal.add(totalDecidedINR, rc.netINRReceived || 0);
+  }
+
+  for (const p of payments) {
+    if (p.direction === 'give' && p.currency !== 'INR') {
+      givenByCurr[p.currency] = decimal.add(givenByCurr[p.currency] || 0, p.amountReceived || 0);
+    } else if ((!p.direction || p.direction === 'receive') && p.currency === 'INR') {
+      totalReceivedINR = decimal.add(totalReceivedINR, p.amountReceived || 0);
+    } else if ((!p.direction || p.direction === 'receive') && p.currency !== 'INR') {
+      givenByCurr[p.currency] = decimal.add(givenByCurr[p.currency] || 0, p.amountReceived || 0);
+    }
+  }
+
+  for (const ip of legacyInrPayments) {
+    totalReceivedINR = decimal.add(totalReceivedINR, ip.amountINR || 0);
+  }
+
+  for (const ob of openingBalances) {
+    if (ob.currency === 'INR') {
+      if (ob.balanceType === 'receivable') {
+        totalDecidedINR = decimal.add(totalDecidedINR, ob.amount || 0);
+      } else if (ob.balanceType === 'payable' || ob.balanceType === 'cash_held') {
+        totalReceivedINR = decimal.add(totalReceivedINR, ob.amount || 0);
+      }
+    } else if (ob.currency) {
+      if (ob.balanceType === 'payable') {
+        decidedByCurr[ob.currency] = decimal.add(decidedByCurr[ob.currency] || 0, ob.amount || 0);
+      } else if (ob.balanceType === 'receivable' || ob.balanceType === 'cash_held') {
+        givenByCurr[ob.currency] = decimal.add(givenByCurr[ob.currency] || 0, ob.amount || 0);
+      }
+    }
+  }
+
+  const allCurr = new Set([...Object.keys(decidedByCurr), ...Object.keys(givenByCurr)]);
+  const currencyGivenDue = Array.from(allCurr).map((curr) => {
+    const totalDecided = decimal.round2(decidedByCurr[curr] || 0);
+    const totalGiven = decimal.round2(givenByCurr[curr] || 0);
+    const due = Math.max(0, decimal.round2(decimal.subtract(totalDecided, totalGiven)));
+    const excessGiven = Math.max(0, decimal.round2(decimal.subtract(totalGiven, totalDecided)));
+    return { currency: curr, totalDecided, totalGiven, due, excessGiven };
+  });
+
+  const roundedDecidedINR = decimal.round2(totalDecidedINR);
+  const roundedReceivedINR = decimal.round2(totalReceivedINR);
+
+  return {
+    currencyGivenDue,
+    inrReceiveDue: {
+      totalDecidedINR: roundedDecidedINR,
+      totalReceivedINR: roundedReceivedINR,
+      dueINR: Math.max(0, decimal.round2(decimal.subtract(roundedDecidedINR, roundedReceivedINR))),
+      excessReceivedINR: Math.max(0, decimal.round2(decimal.subtract(roundedReceivedINR, roundedDecidedINR))),
+    },
+    totalRateCuts: rateCuts.length,
+  };
+}
+
+/**
+ * Batch-compute Exchange Party dues for a list of exchange parties.
+ */
+async function getAllExchangePartyDues(userId, exchangeParties) {
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  if (!exchangeParties || exchangeParties.length === 0) return {};
+
+  const partyIds = exchangeParties.map(p => p._id);
+
+  const [rateCuts, payments, openingBalances] = await Promise.all([
+    CurrencyExchange.find({
+      user: userObjectId,
+      isReversed: false
+    }),
+    Payment.find({ user: userObjectId, party: { $in: partyIds }, isReversed: false }),
+    OpeningBalance.find({ user: userObjectId, party: { $in: partyIds } }),
+  ]);
+
+  const rateCutIds = rateCuts.map(r => r._id);
+  const legacyInrPayments = rateCutIds.length
+    ? await ExchangeINRPayment.find({ user: userObjectId, exchange: { $in: rateCutIds } })
+    : [];
+
+  const rcByParty = {};
+  const payByParty = {};
+  const obByParty = {};
+  const legacyByRc = {};
+  const nameToId = {};
+
+  exchangeParties.forEach(p => {
+    const k = String(p._id);
+    rcByParty[k] = [];
+    payByParty[k] = [];
+    obByParty[k] = [];
+    nameToId[p.name.trim().toLowerCase()] = k;
+  });
+
+  rateCuts.forEach(rc => {
+    const partyKey = rc.party ? String(rc.party) : null;
+    const nameKey = rc.exchangePartyName ? nameToId[rc.exchangePartyName.trim().toLowerCase()] : null;
+    const k = (partyKey && rcByParty[partyKey]) ? partyKey : nameKey;
+    if (k && rcByParty[k]) rcByParty[k].push(rc);
+  });
+  payments.forEach(p => {
+    const k = String(p.party);
+    if (payByParty[k]) payByParty[k].push(p);
+  });
+  openingBalances.forEach(ob => {
+    const k = String(ob.party);
+    if (obByParty[k]) obByParty[k].push(ob);
+  });
+  legacyInrPayments.forEach(ip => {
+    const rcid = String(ip.exchange);
+    if (!legacyByRc[rcid]) legacyByRc[rcid] = [];
+    legacyByRc[rcid].push(ip);
+  });
+
+  const result = {};
+  exchangeParties.forEach(p => {
+    const k = String(p._id);
+    const partyLegacy = [];
+    (rcByParty[k] || []).forEach(rc => {
+      if (legacyByRc[String(rc._id)]) partyLegacy.push(...legacyByRc[String(rc._id)]);
+    });
+    result[k] = computeExchangePartyDuesFromDocs(
+      rcByParty[k] || [],
+      payByParty[k] || [],
+      obByParty[k] || [],
+      partyLegacy
+    );
+  });
+  return result;
+}
+
+/**
+ * Get per-sale multi-currency payment breakdown for a sales party.
+ * Shows how each sale (e.g. 10,000 USD) was settled across multiple currencies (e.g. GBP + USD).
+ */
+async function getPartySalesWithBreakdown(userId, partyId) {
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  const partyObjectId = new mongoose.Types.ObjectId(partyId);
+
+  const [sales, { saleOffsets }] = await Promise.all([
+    Sale.find({ user: userObjectId, party: partyObjectId, status: { $ne: 'cancelled' } })
+      .sort({ saleDate: -1, createdAt: -1 }),
+    getPartyPayableOffsetsBatch(userId, [partyId]),
+  ]);
+
+  const saleIds = sales.map(s => s._id);
+  const allocations = saleIds.length
+    ? await PaymentAllocation.find({ user: userObjectId, sale: { $in: saleIds }, isReversed: false })
+        .populate('payment', 'paymentDate currency amountReceived paymentMethod bankReference')
+    : [];
+
+  const allocsBySale = {};
+  allocations.forEach(a => {
+    const sid = String(a.sale);
+    if (!allocsBySale[sid]) allocsBySale[sid] = [];
+    allocsBySale[sid].push(a);
+  });
+
+  const breakdowns = {};
+  for (const sale of sales) {
+    const isForeign = Boolean(sale.foreignCurrency && sale.foreignCurrency !== 'INR' && sale.saleAmountForeign > 0);
+    const saleCurr = isForeign ? sale.foreignCurrency : 'INR';
+    const totalSale = decimal.round2(isForeign ? sale.saleAmountForeign : sale.saleAmountINR);
+    const saleAllocs = allocsBySale[String(sale._id)] || [];
+    const byCurr = {};
+    let totalSettled = 0;
+
+    for (const a of saleAllocs) {
+      const payCurr = a.currency || a.payment?.currency || saleCurr;
+      let settled = 0;
+      if (payCurr === saleCurr) {
+        settled = a.allocatedAmount;
+      } else if (a.settlementAmountInSaleCurrency) {
+        settled = a.settlementAmountInSaleCurrency;
+      } else if (a.isCrossCurrency && a.exchangeRateUsed) {
+        settled = decimal.multiply(a.allocatedAmount, a.exchangeRateUsed);
+      }
+      totalSettled = decimal.add(totalSettled, settled);
+      if (!byCurr[payCurr]) {
+        byCurr[payCurr] = {
+          currency: payCurr,
+          paidAmount: 0,
+          settledAmount: 0,
+          isCrossCurrency: payCurr !== saleCurr,
+          rates: []
+        };
+      }
+      byCurr[payCurr].paidAmount = decimal.add(byCurr[payCurr].paidAmount, a.allocatedAmount);
+      byCurr[payCurr].settledAmount = decimal.add(byCurr[payCurr].settledAmount, settled);
+      if (a.exchangeRateUsed && !byCurr[payCurr].rates.includes(a.exchangeRateUsed)) {
+        byCurr[payCurr].rates.push(a.exchangeRateUsed);
+      }
+    }
+
+    const payableOffset = decimal.round2(saleOffsets[String(sale._id)] || 0);
+    const effectiveSettled = decimal.round2(decimal.add(totalSettled, payableOffset));
+    const outstanding = Math.max(0, decimal.round2(decimal.subtract(totalSale, effectiveSettled)));
+
+    breakdowns[String(sale._id)] = {
+      saleId: sale._id,
+      currency: saleCurr,
+      totalSale,
+      totalSettled: decimal.round2(totalSettled),
+      payableOffset,
+      outstanding,
+      paidBreakdown: Object.values(byCurr).map(b => ({
+        currency: b.currency,
+        paidAmount: decimal.round2(b.paidAmount),
+        settledAmount: decimal.round2(b.settledAmount),
+        isCrossCurrency: b.isCrossCurrency,
+        rates: b.rates
+      }))
+    };
+  }
+
+  return breakdowns;
+}
+
+/**
+ * Get unpaid receivable Opening Balances for a party (or all parties if partyId is null),
+ * accounting for payable OB offsets and payment openingBalanceAllocations.
+ */
+async function getOpeningBalanceOutstandings(userId, partyId = null, currency = null) {
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  const obFilter = { user: userObjectId, balanceType: 'receivable' };
+  if (partyId) obFilter.party = new mongoose.Types.ObjectId(partyId);
+  if (currency) obFilter.currency = currency;
+
+  const payFilter = { user: userObjectId, isReversed: false, 'openingBalanceAllocations.0': { $exists: true } };
+  if (partyId) payFilter.party = new mongoose.Types.ObjectId(partyId);
+
+  const [openingBalances, payments] = await Promise.all([
+    OpeningBalance.find(obFilter).populate('party', 'name country partyType').sort({ effectiveDate: 1, createdAt: 1 }),
+    Payment.find(payFilter).select('openingBalanceAllocations'),
+  ]);
+
+  const paidByOb = {};
+  payments.forEach(p => {
+    (p.openingBalanceAllocations || []).forEach(oa => {
+      const k = String(oa.openingBalance);
+      const settled = oa.settlementAmountInOBCurrency || oa.allocatedAmount || 0;
+      paidByOb[k] = decimal.add(paidByOb[k] || 0, settled);
+    });
+  });
+
+  const partyIds = [...new Set(openingBalances.map(ob => ob.party?._id || ob.party).filter(Boolean))];
+  const { obOffsets } = await getPartyPayableOffsetsBatch(userId, partyIds);
+
+  const results = [];
+  for (const ob of openingBalances) {
+    const idStr = String(ob._id);
+    const offset = decimal.round2(obOffsets[idStr] || 0);
+    const paid = decimal.round2(paidByOb[idStr] || 0);
+    const remaining = Math.max(0, decimal.round2(decimal.subtract(decimal.subtract(ob.amount, offset), paid)));
+    results.push({
+      ob,
+      currency: ob.currency,
+      totalAmount: decimal.round2(ob.amount),
+      payableOffset: offset,
+      paidAmount: paid,
+      remaining,
+    });
+  }
+  return results;
+}
+
+/**
+ * Auto-allocate an incoming payment against a party's unpaid receivable Opening Balances
+ * in the same currency (FIFO). Returns { obAllocations, remainingPaymentAmount }.
+ */
+async function computeAutoOpeningBalanceAllocation(userId, partyId, amount, paymentCurrency) {
+  const obList = await getOpeningBalanceOutstandings(userId, partyId, paymentCurrency);
+  const obAllocations = [];
+  let remaining = parseFloat(amount) || 0;
+
+  for (const item of obList) {
+    if (remaining <= 0.001) break;
+    if (item.remaining <= 0.001) continue;
+    const alloc = decimal.round2(Math.min(item.remaining, remaining));
+    if (alloc > 0) {
+      obAllocations.push({
+        openingBalance: item.ob._id,
+        allocatedAmount: alloc,
+        currency: paymentCurrency,
+        isCrossCurrency: false,
+      });
+      remaining = decimal.round2(decimal.subtract(remaining, alloc));
+    }
+  }
+
+  return { obAllocations, remainingPaymentAmount: remaining };
+}
+
 module.exports = {
   computeDirectAllocatedForSale,
   computePartyPayableOffsets,
@@ -1046,6 +1640,12 @@ module.exports = {
   getPartyBalances,
   getAllPartyBalances,
   computeAutoPaymentAllocation,
+  getOpeningBalanceOutstandings,
+  computeAutoOpeningBalanceAllocation,
+  getPartyAvailableAdvance,
+  getExchangePartyDues,
+  getAllExchangePartyDues,
+  getPartySalesWithBreakdown,
   getCurrencyHoldings,
   getWalletBalances,
   getDashboardSummary

@@ -1,11 +1,12 @@
 const mongoose = require('mongoose');
 const CurrencyExchange = require('../models/CurrencyExchange');
+const Party = require('../models/Party');
 const AuditLog = require('../models/AuditLog');
 const accountingService = require('../services/accountingService');
 const { success, error } = require('../utils/apiResponse');
 const decimal = require('../utils/decimal');
 
-// @desc    Get all currency exchanges
+// @desc    Get all rate-cut / exchange records
 // @route   GET /api/exchanges
 const getExchanges = async (req, res, next) => {
   try {
@@ -15,9 +16,7 @@ const getExchanges = async (req, res, next) => {
 
     const filter = { user: req.user.id };
     if (req.query.currency) filter.foreignCurrency = req.query.currency;
-    // An exchange can be linked to a party either by its ObjectId (`party`) or by
-    // the exchange party's name (`exchangePartyName`). When both are provided,
-    // match either so that both newly-linked and legacy/exchange-party records show up.
+    // Match by party ObjectId or exchangePartyName when both are provided
     if (req.query.party && req.query.exchangePartyName) {
       filter.$or = [
         { party: req.query.party },
@@ -37,7 +36,7 @@ const getExchanges = async (req, res, next) => {
 
     const total = await CurrencyExchange.countDocuments(filter);
     const exchanges = await CurrencyExchange.find(filter)
-      .populate('party', 'name country')
+      .populate('party', 'name country partyType')
       .sort({ exchangeDate: -1, createdAt: -1 })
       .skip(skip)
       .limit(limit);
@@ -63,7 +62,7 @@ const getCurrencyBalances = async (req, res, next) => {
   }
 };
 
-// @desc    Create a currency exchange record
+// @desc    Create a rate-cut record (decides exchange rate & amounts; no transaction happens yet)
 // @route   POST /api/exchanges
 const createExchange = async (req, res, next) => {
   try {
@@ -74,56 +73,46 @@ const createExchange = async (req, res, next) => {
       foreignAmountExchanged,
       exchangeRate,
       exchangeFee,
+      bankCharges,
       netINRReceived,
       bankReference,
+      referenceNumber,
       notes,
       source,
       exchangePartyName,
-      paymentReceivedPercent,
-      inrReceivedAmount,
     } = req.body;
 
     if (!foreignCurrency || !foreignAmountExchanged || !exchangeRate) {
       return error(res, 'foreignCurrency, foreignAmountExchanged, and exchangeRate are required', 400);
     }
 
+    // Resolve exchange party (by ID or name)
+    let resolvedParty = null;
+    if (party) {
+      resolvedParty = await Party.findOne({ _id: party, user: req.user.id });
+    } else if (exchangePartyName) {
+      resolvedParty = await Party.findOne({ user: req.user.id, name: exchangePartyName.trim() });
+    }
+
+    if (!resolvedParty && !exchangePartyName) {
+      return error(res, 'Exchange party is required for rate-cut', 400);
+    }
+
     const fxAmount = decimal.round2(parseFloat(foreignAmountExchanged));
     const rate = parseFloat(exchangeRate);
-    const fee = exchangeFee ? decimal.round2(parseFloat(exchangeFee)) : 0;
+    const feeVal = exchangeFee !== undefined ? exchangeFee : bankCharges;
+    const fee = feeVal ? decimal.round2(parseFloat(feeVal)) : 0;
     const grossINR = decimal.round2(decimal.multiply(fxAmount, rate));
-    const netINR = netINRReceived != null
+    const netINR = netINRReceived != null && netINRReceived !== ''
       ? decimal.round2(parseFloat(netINRReceived))
       : decimal.round2(decimal.subtract(grossINR, fee));
 
-    // Payment-received tracking: how much of the expected INR the user has actually
-    // collected from the currency-exchange party (Full payment = 100, half = 50, etc.)
-    const pct = (paymentReceivedPercent !== undefined && paymentReceivedPercent !== null && paymentReceivedPercent !== '')
-      ? Math.min(100, Math.max(0, parseFloat(paymentReceivedPercent) || 0))
-      : 0;
-    // Prefer an explicitly entered INR received amount (manual entry); otherwise derive from percent
-    let inrReceived;
-    if (inrReceivedAmount !== undefined && inrReceivedAmount !== null && inrReceivedAmount !== '') {
-      inrReceived = decimal.round2(Math.min(netINR, parseFloat(inrReceivedAmount) || 0));
-    } else {
-      inrReceived = decimal.round2(decimal.multiply(netINR, decimal.divide(pct, 100)));
-    }
-    const inrPending = decimal.round2(decimal.subtract(netINR, inrReceived));
-
-    // Validate: don't let exchange exceed available holding
-    if (source !== 'external' && source !== 'opening_balance') {
-      const holding = await accountingService.getCurrencyHoldings(req.user.id, foreignCurrency);
-      if (holding && holding.currentHolding < fxAmount - 0.001) {
-        return error(
-          res,
-          `Insufficient ${foreignCurrency} balance. Available: ${holding.currentHolding}, Requested: ${fxAmount}`,
-          400
-        );
-      }
-    }
-
+    // Rate-Cut only finalizes the rate and amounts. No currency or INR transaction
+    // happens yet — both Currency Given Due and INR Receive Due become due on the
+    // exchange party until settled via Give Payment and Receive Payment.
     const exchange = await CurrencyExchange.create({
       user: req.user.id,
-      party: party || null,
+      party: resolvedParty ? resolvedParty._id : (party || null),
       exchangeDate: exchangeDate ? new Date(exchangeDate) : new Date(),
       foreignCurrency,
       foreignAmountExchanged: fxAmount,
@@ -131,16 +120,17 @@ const createExchange = async (req, res, next) => {
       grossINRAmount: grossINR,
       exchangeFee: fee,
       netINRReceived: netINR,
-      exchangePartyName: exchangePartyName || null,
-      paymentReceivedPercent: pct,
-      inrReceivedAmount: inrReceived,
-      inrPendingAmount: inrPending,
-      bankReference,
+      exchangePartyName: resolvedParty ? resolvedParty.name : (exchangePartyName || null),
+      paymentReceivedPercent: 0,
+      inrReceivedAmount: 0,
+      inrPendingAmount: netINR,
+      bankReference: bankReference || referenceNumber || '',
       notes,
       source: source || 'payment',
+      isRateCut: true,
     });
 
-    await exchange.populate('party', 'name country');
+    await exchange.populate('party', 'name country partyType');
 
     await AuditLog.create({
       user: req.user.id,
@@ -151,62 +141,67 @@ const createExchange = async (req, res, next) => {
       ip: req.ip,
     });
 
-    return success(res, exchange, 'Currency exchange recorded successfully', 201);
+    return success(res, exchange, 'Rate-cut finalized successfully', 201);
   } catch (err) {
     next(err);
   }
 };
 
-// @desc    Update a currency exchange
+// @desc    Update a rate-cut record
 // @route   PUT /api/exchanges/:id
 const updateExchange = async (req, res, next) => {
   try {
     const exchange = await CurrencyExchange.findOne({ _id: req.params.id, user: req.user.id });
-    if (!exchange) return error(res, 'Exchange not found', 404);
-    if (exchange.isReversed) return error(res, 'Cannot edit a reversed exchange', 400);
+    if (!exchange) return error(res, 'Rate-cut not found', 404);
+    if (exchange.isReversed) return error(res, 'Cannot edit a reversed rate-cut', 400);
 
     const before = exchange.toObject();
-    const allowed = ['exchangeDate', 'exchangeRate', 'exchangeFee', 'netINRReceived', 'bankReference', 'notes', 'party', 'exchangePartyName'];
+    const allowed = ['exchangeDate', 'foreignCurrency', 'exchangeRate', 'exchangeFee', 'netINRReceived', 'bankReference', 'notes', 'party', 'exchangePartyName'];
     allowed.forEach((f) => {
       if (req.body[f] !== undefined) exchange[f] = req.body[f];
     });
+    if (req.body.bankCharges !== undefined && req.body.exchangeFee === undefined) {
+      exchange.exchangeFee = decimal.round2(parseFloat(req.body.bankCharges) || 0);
+    }
+    if (req.body.referenceNumber !== undefined && req.body.bankReference === undefined) {
+      exchange.bankReference = req.body.referenceNumber;
+    }
 
-    // Recalculate gross
+    if (req.body.party) {
+      const p = await Party.findOne({ _id: req.body.party, user: req.user.id });
+      if (p) exchange.exchangePartyName = p.name;
+    }
+
     if (req.body.foreignAmountExchanged) exchange.foreignAmountExchanged = decimal.round2(parseFloat(req.body.foreignAmountExchanged));
     exchange.grossINRAmount = decimal.round2(decimal.multiply(exchange.foreignAmountExchanged, exchange.exchangeRate));
-    if (!req.body.netINRReceived) {
-      exchange.netINRReceived = decimal.round2(decimal.subtract(exchange.grossINRAmount, exchange.exchangeFee));
+    if (req.body.netINRReceived == null || req.body.netINRReceived === '') {
+      exchange.netINRReceived = decimal.round2(decimal.subtract(exchange.grossINRAmount, exchange.exchangeFee || 0));
+    } else {
+      exchange.netINRReceived = decimal.round2(parseFloat(req.body.netINRReceived));
     }
 
-    // Recalculate payment-received tracking (Full / partial %)
-    if (req.body.paymentReceivedPercent !== undefined && req.body.paymentReceivedPercent !== null && req.body.paymentReceivedPercent !== '') {
-      exchange.paymentReceivedPercent = Math.min(100, Math.max(0, parseFloat(req.body.paymentReceivedPercent) || 0));
-    }
-    // Prefer an explicitly entered INR received amount (manual entry) over percent-derived
-    if (req.body.inrReceivedAmount !== undefined && req.body.inrReceivedAmount !== null && req.body.inrReceivedAmount !== '') {
-      exchange.inrReceivedAmount = decimal.round2(Math.min(exchange.netINRReceived, parseFloat(req.body.inrReceivedAmount) || 0));
-    } else {
-      const pctVal = exchange.paymentReceivedPercent || 0;
-      exchange.inrReceivedAmount = decimal.round2(decimal.multiply(exchange.netINRReceived, decimal.divide(pctVal, 100)));
-    }
-    exchange.inrPendingAmount = decimal.round2(decimal.subtract(exchange.netINRReceived, exchange.inrReceivedAmount));
+    exchange.paymentReceivedPercent = 0;
+    exchange.inrReceivedAmount = 0;
+    exchange.inrPendingAmount = exchange.netINRReceived;
+    exchange.isRateCut = true;
 
     await exchange.save();
+    await exchange.populate('party', 'name country partyType');
     await AuditLog.create({ user: req.user.id, entityType: 'CurrencyExchange', entityId: exchange._id, action: 'update', before, after: exchange.toObject(), ip: req.ip });
-    return success(res, exchange, 'Exchange updated successfully');
+    return success(res, exchange, 'Rate-cut updated successfully');
   } catch (err) {
     next(err);
   }
 };
 
-// @desc    Reverse a currency exchange
+// @desc    Reverse a rate-cut record
 // @route   POST /api/exchanges/:id/reverse
 const reverseExchange = async (req, res, next) => {
   try {
     const { reason } = req.body;
     const exchange = await CurrencyExchange.findOne({ _id: req.params.id, user: req.user.id });
-    if (!exchange) return error(res, 'Exchange not found', 404);
-    if (exchange.isReversed) return error(res, 'Exchange is already reversed', 400);
+    if (!exchange) return error(res, 'Rate-cut not found', 404);
+    if (exchange.isReversed) return error(res, 'Rate-cut is already reversed', 400);
 
     const before = exchange.toObject();
     exchange.isReversed = true;
@@ -215,21 +210,21 @@ const reverseExchange = async (req, res, next) => {
     await exchange.save();
 
     await AuditLog.create({ user: req.user.id, entityType: 'CurrencyExchange', entityId: exchange._id, action: 'reverse', before, after: exchange.toObject(), ip: req.ip });
-    return success(res, exchange, 'Exchange reversed successfully');
+    return success(res, exchange, 'Rate-cut reversed successfully');
   } catch (err) {
     next(err);
   }
 };
 
-// @desc    Hard delete a currency exchange
+// @desc    Hard delete a rate-cut record
 // @route   DELETE /api/exchanges/:id
 const deleteExchange = async (req, res, next) => {
   try {
     const exchange = await CurrencyExchange.findOne({ _id: req.params.id, user: req.user.id });
-    if (!exchange) return error(res, 'Exchange not found', 404);
+    if (!exchange) return error(res, 'Rate-cut not found', 404);
     await CurrencyExchange.deleteOne({ _id: req.params.id });
     await AuditLog.create({ user: req.user.id, entityType: 'CurrencyExchange', entityId: req.params.id, action: 'delete', before: exchange.toObject(), ip: req.ip });
-    return success(res, null, 'Exchange deleted successfully');
+    return success(res, null, 'Rate-cut deleted successfully');
   } catch (err) { next(err); }
 };
 

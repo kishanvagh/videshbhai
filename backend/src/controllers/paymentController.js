@@ -1,6 +1,7 @@
 const Payment = require('../models/Payment');
 const Sale = require('../models/Sale');
 const Party = require('../models/Party');
+const OpeningBalance = require('../models/OpeningBalance');
 const PaymentAllocation = require('../models/PaymentAllocation');
 const AuditLog = require('../models/AuditLog');
 const accountingService = require('../services/accountingService');
@@ -38,6 +39,12 @@ const getPayments = async (req, res, next) => {
       filter.isReversed = req.query.isReversed === 'true';
     }
 
+    if (req.query.direction === 'give') {
+      filter.direction = 'give';
+    } else if (req.query.direction === 'receive') {
+      filter.$or = [{ direction: 'receive' }, { direction: { $exists: false } }];
+    }
+
     if (req.query.startDate || req.query.endDate) {
       filter.paymentDate = {};
       if (req.query.startDate) filter.paymentDate.$gte = new Date(req.query.startDate);
@@ -46,7 +53,7 @@ const getPayments = async (req, res, next) => {
 
     const total = await Payment.countDocuments(filter);
     const payments = await Payment.find(filter)
-      .populate('party', 'name country preferredCurrency')
+      .populate('party', 'name country preferredCurrency partyType')
       .sort({ paymentDate: -1, createdAt: -1 })
       .skip(skip)
       .limit(limit);
@@ -56,16 +63,64 @@ const getPayments = async (req, res, next) => {
     const allocations = await PaymentAllocation.find({
       payment: { $in: paymentIds },
       isReversed: false
-    });
+    }).populate('sale', 'invoiceNumber foreignCurrency saleAmountForeign saleAmountINR');
 
     const paymentsWithStats = payments.map(p => {
+      const dir = p.direction || 'receive';
+      if (dir === 'give' || p.party?.partyType === 'exchange') {
+        return {
+          ...p.toObject(),
+          direction: dir,
+          totalAllocated: 0,
+          unallocatedAmount: 0,
+          settledDetails: []
+        };
+      }
       const pAllocations = allocations.filter(a => a.payment.toString() === p._id.toString());
-      const totalAllocated = pAllocations.reduce((sum, a) => decimal.add(sum, a.allocatedAmount), 0);
+      const pObAllocations = p.openingBalanceAllocations || [];
+      const saleAllocated = pAllocations.reduce((sum, a) => decimal.add(sum, a.allocatedAmount), 0);
+      const obAllocated = pObAllocations.reduce((sum, oa) => decimal.add(sum, oa.allocatedAmount || 0), 0);
+      const totalAllocated = decimal.add(saleAllocated, obAllocated);
       const unallocated = Math.max(0, decimal.subtract(p.amountReceived, totalAllocated));
+      const settledDetails = [
+        ...pAllocations.map(a => {
+          const s = a.sale;
+          const targetCurrency = (s && s.foreignCurrency && s.foreignCurrency !== 'INR' && s.saleAmountForeign > 0)
+            ? s.foreignCurrency
+            : 'INR';
+          const settledAmount = targetCurrency === p.currency
+            ? a.allocatedAmount
+            : (a.settlementAmountInSaleCurrency || (a.exchangeRateUsed ? decimal.multiply(a.allocatedAmount, a.exchangeRateUsed) : a.allocatedAmount));
+          return {
+            invoiceNumber: s?.invoiceNumber || '',
+            targetCurrency,
+            allocatedAmount: decimal.round2(a.allocatedAmount),
+            settledAmount: decimal.round2(settledAmount),
+            isCrossCurrency: targetCurrency !== p.currency,
+            exchangeRateUsed: a.exchangeRateUsed || null
+          };
+        }),
+        ...pObAllocations.map(oa => {
+          const targetCurrency = oa.currency || p.currency;
+          const settledAmount = targetCurrency === p.currency
+            ? (oa.allocatedAmount || 0)
+            : (oa.settlementAmountInOBCurrency || (oa.exchangeRateUsed ? decimal.multiply(oa.allocatedAmount, oa.exchangeRateUsed) : oa.allocatedAmount));
+          return {
+            invoiceNumber: 'OB-' + String(oa.openingBalance).slice(-6).toUpperCase(),
+            targetCurrency,
+            allocatedAmount: decimal.round2(oa.allocatedAmount || 0),
+            settledAmount: decimal.round2(settledAmount),
+            isCrossCurrency: targetCurrency !== p.currency,
+            exchangeRateUsed: oa.exchangeRateUsed || null
+          };
+        })
+      ];
       return {
         ...p.toObject(),
+        direction: dir,
         totalAllocated: decimal.round2(totalAllocated),
-        unallocatedAmount: decimal.round2(unallocated)
+        unallocatedAmount: decimal.round2(unallocated),
+        settledDetails
       };
     });
 
@@ -83,7 +138,7 @@ const getPayments = async (req, res, next) => {
   }
 };
 
-// @desc    Create a new payment with optional immediate allocations
+// @desc    Create a new payment (receive or give) with optional immediate allocations
 // @route   POST /api/payments
 // @access  Private
 const createPayment = async (req, res, next) => {
@@ -92,22 +147,26 @@ const createPayment = async (req, res, next) => {
       party: partyId,
       paymentDate,
       amountReceived,
+      amount,
       currency,
       paymentMethod,
       bankReference,
       referenceNumber,
       notes,
       isAdvance,
-      allocations
+      direction: rawDirection,
+      allocations,
+      openingBalanceAllocations
     } = req.body;
 
     if (!partyId) {
       return error(res, 'Party is required', 400);
     }
 
-    const numericAmount = parseFloat(amountReceived);
+    const direction = rawDirection === 'give' ? 'give' : 'receive';
+    const numericAmount = parseFloat(amountReceived ?? amount);
     if (isNaN(numericAmount) || numericAmount <= 0) {
-      return error(res, 'Amount received must be a positive number', 400);
+      return error(res, 'Amount must be a positive number', 400);
     }
 
     const party = await Party.findOne({ _id: partyId, user: req.user.id });
@@ -115,23 +174,128 @@ const createPayment = async (req, res, next) => {
       return error(res, 'Party not found or does not belong to you', 404);
     }
 
-    const paymentCurrency = currency || party.preferredCurrency || 'INR';
+    const isExchangeParty = party.partyType === 'exchange';
+    let paymentCurrency = currency || party.preferredCurrency || 'INR';
 
-    // Validate allocations array if provided
+    // Enforce business flow rules by party type and direction
+    if (direction === 'receive') {
+      if (isExchangeParty) {
+        // Receiving payment from an exchange party is always in INR
+        if (currency && currency !== 'INR') {
+          return error(res, 'Payments received from an exchange party must be in INR', 400);
+        }
+        paymentCurrency = 'INR';
+      }
+    } else {
+      // direction === 'give'
+      if (isExchangeParty) {
+        // Giving payment to an exchange party is in foreign currency (not INR)
+        if (paymentCurrency === 'INR') {
+          return error(res, 'Give payment to an exchange party must be in foreign currency', 400);
+        }
+      } else {
+        // Returning advance payment or paying payable opening balance to a sales party
+        const adv = await accountingService.getPartyAvailableAdvance(req.user.id, partyId, paymentCurrency);
+        const totalGiveable = adv.totalGiveableInCurrency ?? adv.availableInCurrency ?? 0;
+        if (totalGiveable < numericAmount - 0.001) {
+          return error(
+            res,
+            `Cannot give ${numericAmount} ${paymentCurrency}. Available advance / payable due for ${party.name} is ${totalGiveable} ${paymentCurrency}.`,
+            400
+          );
+        }
+      }
+
+      // Check wallet balance before giving out currency
+      if (paymentCurrency === 'INR') {
+        const wallet = await accountingService.getWalletBalances(req.user.id);
+        const inrWallet = wallet.find(w => w.currency === 'INR');
+        if (inrWallet && inrWallet.currentHolding < numericAmount - 0.001) {
+          return error(res, `Insufficient INR wallet balance. Available: ${inrWallet.currentHolding}, Requested: ${numericAmount}`, 400);
+        }
+      } else {
+        const holding = await accountingService.getCurrencyHoldings(req.user.id, paymentCurrency);
+        if (holding && holding.currentHolding < numericAmount - 0.001) {
+          return error(res, `Insufficient ${paymentCurrency} wallet balance. Available: ${holding.currentHolding}, Requested: ${numericAmount}`, 400);
+        }
+      }
+    }
+
+    // Validate allocations array if provided (only for receive payments from sales parties)
     let totalAllocatedToApply = 0;
-    let effectiveAllocations = (allocations && Array.isArray(allocations)) ? allocations : [];
+    let effectiveAllocations = (direction === 'receive' && !isExchangeParty && allocations && Array.isArray(allocations))
+      ? allocations
+      : [];
+    let effectiveObAllocations = (direction === 'receive' && !isExchangeParty && openingBalanceAllocations && Array.isArray(openingBalanceAllocations))
+      ? openingBalanceAllocations
+      : [];
 
-    // AUTO-ALLOCATE: when no invoice allocations were specified, apply the payment
-    // to the party's oldest outstanding invoices in the same currency. This makes
-    // "Received" go up and "Due / Outstanding" go down automatically whenever a
-    // payment is recorded against a party.
-    if (effectiveAllocations.length === 0 && !Boolean(isAdvance)) {
-      effectiveAllocations = await accountingService.computeAutoPaymentAllocation(
+    // AUTO-ALLOCATE: when no invoice or opening-balance allocations were specified for a sales party receipt
+    // and not explicitly marked as advance, settle unpaid receivable Opening Balances first, then oldest Sales.
+    if (
+      direction === 'receive' &&
+      !isExchangeParty &&
+      effectiveAllocations.length === 0 &&
+      effectiveObAllocations.length === 0 &&
+      !Boolean(isAdvance)
+    ) {
+      const obAuto = await accountingService.computeAutoOpeningBalanceAllocation(
         req.user.id,
         partyId,
         numericAmount,
         paymentCurrency
       );
+      effectiveObAllocations = obAuto.obAllocations;
+      if (obAuto.remainingPaymentAmount > 0.001) {
+        effectiveAllocations = await accountingService.computeAutoPaymentAllocation(
+          req.user.id,
+          partyId,
+          obAuto.remainingPaymentAmount,
+          paymentCurrency
+        );
+      }
+    }
+
+    // Validate opening balance allocations if any
+    const validatedObAllocations = [];
+    if (effectiveObAllocations.length > 0) {
+      const obOutstandings = await accountingService.getOpeningBalanceOutstandings(req.user.id, partyId);
+      const obOutMap = {};
+      obOutstandings.forEach(item => { obOutMap[String(item.ob._id)] = item; });
+
+      for (const item of effectiveObAllocations) {
+        const itemAmount = parseFloat(item.allocatedAmount ?? item.amountAllocated);
+        if (isNaN(itemAmount) || itemAmount <= 0) {
+          return error(res, 'Each opening balance allocation amount must be greater than zero', 400);
+        }
+        totalAllocatedToApply = decimal.add(totalAllocatedToApply, itemAmount);
+
+        const obInfo = obOutMap[String(item.openingBalance)];
+        if (!obInfo) {
+          return error(res, `Opening balance ${item.openingBalance} not found for this party`, 404);
+        }
+
+        const isCross = Boolean(item.isCrossCurrency) || (obInfo.currency !== paymentCurrency);
+        let settledAmount = itemAmount;
+        if (isCross && item.settlementAmountInOBCurrency) {
+          settledAmount = parseFloat(item.settlementAmountInOBCurrency);
+        } else if (isCross && item.exchangeRateUsed) {
+          settledAmount = decimal.multiply(itemAmount, parseFloat(item.exchangeRateUsed));
+        }
+
+        if (settledAmount > obInfo.remaining + 0.01) {
+          return error(res, `Allocation of ${settledAmount} ${obInfo.currency} exceeds opening balance due ${obInfo.remaining} ${obInfo.currency}`, 400);
+        }
+
+        validatedObAllocations.push({
+          openingBalance: obInfo.ob._id,
+          allocatedAmount: decimal.round2(itemAmount),
+          currency: obInfo.currency,
+          isCrossCurrency: isCross,
+          exchangeRateUsed: item.exchangeRateUsed ? Number(item.exchangeRateUsed) : null,
+          settlementAmountInOBCurrency: decimal.round2(settledAmount),
+        });
+      }
     }
 
     if (effectiveAllocations && effectiveAllocations.length > 0) {
@@ -164,14 +328,14 @@ const createPayment = async (req, res, next) => {
           return error(res, `Allocation of ${settledAmount} exceeds outstanding balance ${availableOutstanding} for invoice ${sale.invoiceNumber}`, 400);
         }
       }
-
-      if (totalAllocatedToApply > numericAmount + 0.01) {
-        return error(res, `Total allocations (${totalAllocatedToApply}) cannot exceed payment amount (${numericAmount})`, 400);
-      }
     }
 
-    // Determine if advance
-    const effectiveIsAdvance = Boolean(isAdvance) || (effectiveAllocations.length === 0);
+    if (totalAllocatedToApply > numericAmount + 0.01) {
+      return error(res, `Total allocations (${totalAllocatedToApply}) cannot exceed payment amount (${numericAmount})`, 400);
+    }
+
+    // Determine if advance (only sales-party receive payments with no allocations at all)
+    const effectiveIsAdvance = direction === 'receive' && !isExchangeParty && (Boolean(isAdvance) || (effectiveAllocations.length === 0 && validatedObAllocations.length === 0));
 
     // Create payment
     const payment = await Payment.create({
@@ -183,8 +347,14 @@ const createPayment = async (req, res, next) => {
       paymentMethod: paymentMethod || 'bank_transfer',
       bankReference: bankReference || referenceNumber || '',
       notes,
-      isAdvance: effectiveIsAdvance
+      direction,
+      isAdvance: effectiveIsAdvance,
+      openingBalanceAllocations: validatedObAllocations
     });
+
+    if (validatedObAllocations.length > 0 || (direction === 'give' && !isExchangeParty)) {
+      await accountingService.recalculatePartySalesStatus(req.user.id, partyId);
+    }
 
     const createdAllocations = [];
 
@@ -228,12 +398,12 @@ const createPayment = async (req, res, next) => {
       ip: req.ip
     });
 
-    await payment.populate('party', 'name country preferredCurrency');
+    await payment.populate('party', 'name country preferredCurrency partyType');
 
     return success(res, {
       payment,
       allocations: createdAllocations
-    }, 'Payment created successfully', 201);
+    }, direction === 'give' ? 'Give payment recorded successfully' : 'Payment recorded successfully', 201);
   } catch (err) {
     next(err);
   }
@@ -319,6 +489,11 @@ const reversePayment = async (req, res, next) => {
       });
     }
 
+    // Recalculate party sales statuses if opening balance allocations or give payments changed payable offsets
+    if ((payment.openingBalanceAllocations && payment.openingBalanceAllocations.length > 0) || payment.direction === 'give') {
+      await accountingService.recalculatePartySalesStatus(req.user.id, payment.party);
+    }
+
     await AuditLog.create({
       user: req.user.id,
       entityType: 'Payment',
@@ -345,6 +520,9 @@ const getOutstandingByParty = async (req, res, next) => {
     if (!party) {
       return error(res, 'Party not found', 404);
     }
+    if (party.partyType === 'exchange') {
+      return success(res, [], 'No sales outstanding for exchange party');
+    }
 
     const unsettledSales = await Sale.find({
       user: req.user.id,
@@ -352,7 +530,10 @@ const getOutstandingByParty = async (req, res, next) => {
       status: { $in: ['active', 'partial'] }
     }).sort({ saleDate: 1 });
 
-    const { saleOffsets } = await accountingService.getPartyPayableOffsetsBatch(req.user.id, [partyId]);
+    const [{ saleOffsets }, obOutstandings] = await Promise.all([
+      accountingService.getPartyPayableOffsetsBatch(req.user.id, [partyId]),
+      accountingService.getOpeningBalanceOutstandings(req.user.id, partyId),
+    ]);
 
     const results = [];
     for (const sale of unsettledSales) {
@@ -369,13 +550,41 @@ const getOutstandingByParty = async (req, res, next) => {
           status: sale.status,
           foreignCurrency: sale.foreignCurrency,
           saleAmountINR: sale.saleAmountINR,
-          saleAmountForeign: sale.saleAmountForeign
+          saleAmountForeign: sale.saleAmountForeign,
+          isOpeningBalance: false
         },
         outstanding
       });
     }
 
-    return success(res, results, 'Unsettled sales retrieved successfully');
+    for (const item of obOutstandings) {
+      if (item.remaining <= 0.01) continue;
+      const ob = item.ob;
+      const isForeign = ob.currency && ob.currency !== 'INR';
+      results.push({
+        sale: {
+          id: ob._id,
+          _id: ob._id,
+          invoiceNumber: 'OB-' + ob._id.toString().slice(-6).toUpperCase(),
+          saleDate: ob.effectiveDate,
+          productName: ob.description ? `Opening Balance (${ob.description})` : 'Opening Balance',
+          status: (item.paidAmount > 0.01 || item.payableOffset > 0.01) ? 'partial' : 'active',
+          foreignCurrency: ob.currency,
+          saleAmountINR: isForeign ? 0 : ob.amount,
+          saleAmountForeign: isForeign ? ob.amount : 0,
+          isOpeningBalance: true
+        },
+        outstanding: {
+          outstandingINR: isForeign ? 0 : item.remaining,
+          outstandingForeign: isForeign ? item.remaining : 0,
+          foreignCurrency: ob.currency,
+        }
+      });
+    }
+
+    results.sort((a, b) => new Date(a.sale.saleDate) - new Date(b.sale.saleDate));
+
+    return success(res, results, 'Unsettled sales and opening balances retrieved successfully');
   } catch (err) {
     next(err);
   }
@@ -396,9 +605,39 @@ const deletePayment = async (req, res, next) => {
     for (const saleId of saleIds) {
       await accountingService.recalculateSaleStatus(saleId);
     }
+    if ((payment.openingBalanceAllocations && payment.openingBalanceAllocations.length > 0) || payment.direction === 'give') {
+      await accountingService.recalculatePartySalesStatus(req.user.id, payment.party);
+    }
     await AuditLog.create({ user: req.user.id, entityType: 'Payment', entityId: req.params.id, action: 'delete', before: payment.toObject(), ip: req.ip });
     return success(res, null, 'Payment deleted successfully');
   } catch (err) { next(err); }
+};
+
+// @desc    Get dues summary for all exchange parties (Currency Given Due & INR Receive Due)
+// @route   GET /api/payments/exchange-dues
+// @access  Private
+const getExchangeDuesSummary = async (req, res, next) => {
+  try {
+    const exchangeParties = await Party.find({
+      user: req.user.id,
+      partyType: 'exchange',
+      isActive: true
+    }).sort({ name: 1 });
+
+    const duesMap = await accountingService.getAllExchangePartyDues(req.user.id, exchangeParties);
+    const rows = exchangeParties.map(p => ({
+      party: { _id: p._id, name: p.name, country: p.country, preferredCurrency: p.preferredCurrency },
+      ...(duesMap[String(p._id)] || {
+        currencyGivenDue: [],
+        inrReceiveDue: { totalDecidedINR: 0, totalReceivedINR: 0, dueINR: 0, excessReceivedINR: 0 },
+        totalRateCuts: 0
+      })
+    }));
+
+    return success(res, rows, 'Exchange party dues retrieved successfully');
+  } catch (err) {
+    next(err);
+  }
 };
 
 module.exports = {
@@ -407,5 +646,6 @@ module.exports = {
   getPayment,
   reversePayment,
   getOutstandingByParty,
+  getExchangeDuesSummary,
   deletePayment
 };

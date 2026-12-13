@@ -8,6 +8,7 @@ const validate = require('../middleware/validate');
 router.use(protect);
 
 router.get('/', paymentController.getPayments);
+router.get('/exchange-dues', paymentController.getExchangeDuesSummary);
 
 router.post(
   '/',

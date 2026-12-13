@@ -6,6 +6,7 @@ export const getPayment = (id) => api.get(`/payments/${id}`);
 export const reversePayment = (id, data) => api.post(`/payments/${id}/reverse`, data);
 export const deletePayment = (id) => api.delete(`/payments/${id}`);
 export const getOutstandingByParty = (partyId) => api.get(`/payments/outstanding/${partyId}`);
+export const getExchangeDues = () => api.get('/payments/exchange-dues');
 
 /**
  * Normalizes the /payments/outstanding/:partyId response into a flat invoice

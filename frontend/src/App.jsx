@@ -10,6 +10,7 @@ import CurrencyExchange from './pages/CurrencyExchange';
 import Parties from './pages/Parties';
 import PartyDetail from './pages/Parties/PartyDetail';
 import Reports from './pages/Reports';
+import Profit from './pages/Profit';
 import Settings from './pages/Settings';
 import { PageLoader } from './components/UI/LoadingSpinner';
 
@@ -42,10 +43,12 @@ function AppRoutes() {
         <Route index element={<Dashboard />} />
         <Route path="sold-items" element={<SoldItems />} />
         <Route path="payments" element={<Payments />} />
-        <Route path="currency-exchange" element={<CurrencyExchange />} />
+        <Route path="rate-cut" element={<CurrencyExchange />} />
+        <Route path="currency-exchange" element={<Navigate to="/rate-cut" replace />} />
         <Route path="parties" element={<Parties />} />
         <Route path="parties/:id" element={<PartyDetail />} />
         <Route path="reports" element={<Reports />} />
+        <Route path="profit" element={<Profit />} />
         <Route path="settings" element={<Settings />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

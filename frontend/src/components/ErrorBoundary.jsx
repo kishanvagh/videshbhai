@@ -1,4 +1,5 @@
 import React from 'react';
+import { AlertTriangle } from 'lucide-react';
 
 /**
  * Prevents the entire app from going blank (white screen) when a runtime
@@ -15,7 +16,6 @@ export default class ErrorBoundary extends React.Component {
   }
 
   componentDidCatch(error, errorInfo) {
-    // Keep the details in the DOM so they can be inspected / reported
     console.error('[ErrorBoundary]', error, errorInfo);
   }
 
@@ -36,16 +36,16 @@ export default class ErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-gray-50 flex items-center justify-center p-6">
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
           <div className="card max-w-md w-full text-center py-10">
-            <div className="mx-auto w-14 h-14 rounded-full bg-red-50 flex items-center justify-center mb-4">
-              <span className="text-2xl">⚠️</span>
+            <div className="mx-auto w-12 h-12 rounded-2xl bg-red-50 ring-1 ring-red-200/70 flex items-center justify-center mb-4 text-red-600">
+              <AlertTriangle size={22} />
             </div>
-            <h2 className="text-lg font-bold text-slate-800 mb-1">Something went wrong</h2>
-            <p className="text-sm text-gray-500 mb-4">
+            <h2 className="text-lg font-semibold text-slate-900 mb-1">Something went wrong</h2>
+            <p className="text-sm text-slate-500 mb-4">
               An unexpected error occurred while rendering this page. Your data is safe.
             </p>
-            <p className="text-xs text-gray-400 bg-gray-50 border border-gray-100 rounded-lg p-3 mb-5 break-words">
+            <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200/80 rounded-xl p-3 mb-6 break-words font-mono">
               {this.state.error?.message || 'Unknown error'}
             </p>
             <div className="flex items-center justify-center gap-3">

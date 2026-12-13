@@ -84,6 +84,15 @@ const saleSchema = new mongoose.Schema({
   isOpeningBalance: {
     type: Boolean,
     default: false
+  },
+  isAdvanceSale: {
+    type: Boolean,
+    default: false
+  },
+  advanceAppliedAmount: {
+    type: Number,
+    default: 0,
+    min: 0
   }
 }, {
   timestamps: true

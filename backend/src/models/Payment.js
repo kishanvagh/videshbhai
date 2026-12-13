@@ -45,6 +45,12 @@ const paymentSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  direction: {
+    type: String,
+    enum: ['receive', 'give'],
+    default: 'receive',
+    index: true
+  },
   isReversed: {
     type: Boolean,
     default: false
@@ -59,7 +65,33 @@ const paymentSchema = new mongoose.Schema({
   isOpeningBalance: {
     type: Boolean,
     default: false
-  }
+  },
+  openingBalanceAllocations: [{
+    openingBalance: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'OpeningBalance',
+      required: true
+    },
+    allocatedAmount: {
+      type: Number,
+      required: true,
+      min: 0.01
+    },
+    currency: {
+      type: String,
+      required: true
+    },
+    isCrossCurrency: {
+      type: Boolean,
+      default: false
+    },
+    exchangeRateUsed: {
+      type: Number
+    },
+    settlementAmountInOBCurrency: {
+      type: Number
+    }
+  }]
 }, {
   timestamps: true
 });
@@ -67,5 +99,6 @@ const paymentSchema = new mongoose.Schema({
 paymentSchema.index({ user: 1, party: 1 });
 paymentSchema.index({ user: 1, paymentDate: -1 });
 paymentSchema.index({ user: 1, currency: 1 });
+paymentSchema.index({ user: 1, direction: 1 });
 
 module.exports = mongoose.model('Payment', paymentSchema);

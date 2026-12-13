@@ -4,7 +4,6 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import toast from 'react-hot-toast';
-import { Gem } from 'lucide-react';
 import { login, register as registerApi } from '../../api/auth';
 import { useAuth } from '../../context/AuthContext';
 import LoadingSpinner from '../../components/UI/LoadingSpinner';
@@ -68,28 +67,34 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-900 flex items-center justify-center p-4">
-      <div className="w-full max-w-md">
+    <div className="min-h-screen bg-navy-900 flex items-center justify-center p-4 sm:p-6 relative overflow-hidden">
+      {/* Subtle ambient glow */}
+      <div
+        className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[560px] h-[320px] rounded-full bg-gold-500/10 blur-3xl"
+        aria-hidden="true"
+      />
+
+      <div className="w-full max-w-md relative z-10">
         {/* Brand Header */}
-        <div className="text-center mb-8">
-          <div className="w-14 h-14 bg-gradient-to-tr from-gold-600 to-gold-400 rounded-2xl flex items-center justify-center mx-auto mb-3 shadow-lg shadow-gold-500/20">
-            <Gem size={32} className="text-slate-900" />
+        <div className="text-center mb-7">
+          <div className="w-16 h-16 bg-white rounded-2xl p-2 flex items-center justify-center mx-auto mb-4 shadow-xl ring-1 ring-white/20 overflow-hidden">
+            <img src="/logo.jpg" alt="Amber Jewels Logo" className="w-full h-full object-contain" />
           </div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">JewelBiz Accounting</h1>
-          <p className="text-slate-400 text-sm mt-1">Multi-Currency Jewelry Management System</p>
+          <h1 className="text-2xl font-bold text-white tracking-tight">Amber Jewels Accounting</h1>
+          <p className="text-slate-400 text-sm mt-1">Multi-Currency Bullion &amp; FX Ledger</p>
         </div>
 
-        {/* Card */}
-        <div className="bg-white rounded-2xl shadow-xl overflow-hidden p-8 border border-slate-100">
-          {/* Tab Switcher */}
-          <div className="flex border-b border-gray-100 mb-6">
+        {/* Auth Card */}
+        <div className="bg-white rounded-2xl shadow-2xl overflow-hidden p-6 sm:p-8 border border-slate-200/80">
+          {/* Segmented Tab Switcher */}
+          <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-xl mb-6">
             <button
               type="button"
               onClick={() => setActiveTab('login')}
-              className={`flex-1 py-3 text-sm font-semibold text-center border-b-2 transition-colors ${
+              className={`py-2 text-sm font-medium rounded-lg text-center transition-all ${
                 activeTab === 'login'
-                  ? 'border-gold-500 text-gold-600'
-                  : 'border-transparent text-gray-400 hover:text-gray-600'
+                  ? 'bg-white text-slate-900 shadow-sm font-semibold'
+                  : 'text-slate-500 hover:text-slate-800'
               }`}
             >
               Sign In
@@ -97,10 +102,10 @@ export default function LoginPage() {
             <button
               type="button"
               onClick={() => setActiveTab('register')}
-              className={`flex-1 py-3 text-sm font-semibold text-center border-b-2 transition-colors ${
+              className={`py-2 text-sm font-medium rounded-lg text-center transition-all ${
                 activeTab === 'register'
-                  ? 'border-gold-500 text-gold-600'
-                  : 'border-transparent text-gray-400 hover:text-gray-600'
+                  ? 'bg-white text-slate-900 shadow-sm font-semibold'
+                  : 'text-slate-500 hover:text-slate-800'
               }`}
             >
               Create Account
@@ -114,7 +119,7 @@ export default function LoginPage() {
                 <input
                   type="email"
                   className="input"
-                  placeholder="admin@jewelbiz.com"
+                  placeholder="admin@amberjewels.com"
                   {...loginForm.register('email')}
                 />
                 {loginForm.formState.errors.email && (
@@ -138,7 +143,7 @@ export default function LoginPage() {
               <button
                 type="submit"
                 disabled={submitting}
-                className="btn-primary w-full flex items-center justify-center gap-2 mt-2"
+                className="btn-primary w-full py-2.5 mt-2"
               >
                 {submitting ? <LoadingSpinner size="sm" /> : 'Sign In'}
               </button>
@@ -200,7 +205,7 @@ export default function LoginPage() {
               <button
                 type="submit"
                 disabled={submitting}
-                className="btn-primary w-full flex items-center justify-center gap-2 mt-2"
+                className="btn-primary w-full py-2.5 mt-2"
               >
                 {submitting ? <LoadingSpinner size="sm" /> : 'Register Business'}
               </button>

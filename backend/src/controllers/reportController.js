@@ -61,14 +61,20 @@ const getPaymentsReport = async (req, res, next) => {
       .populate('party', 'name country')
       .sort({ paymentDate: -1 });
 
-    // Group by currency
+    // Group by currency (separate received vs given)
     const byCurrency = {};
+    const givenByCurrency = {};
     payments.forEach(p => {
-      if (!byCurrency[p.currency]) byCurrency[p.currency] = 0;
-      byCurrency[p.currency] = decimal.round2(decimal.add(byCurrency[p.currency], p.amountReceived));
+      if (p.direction === 'give') {
+        if (!givenByCurrency[p.currency]) givenByCurrency[p.currency] = 0;
+        givenByCurrency[p.currency] = decimal.round2(decimal.add(givenByCurrency[p.currency], p.amountReceived));
+      } else {
+        if (!byCurrency[p.currency]) byCurrency[p.currency] = 0;
+        byCurrency[p.currency] = decimal.round2(decimal.add(byCurrency[p.currency], p.amountReceived));
+      }
     });
 
-    return success(res, { payments, summary: { byCurrency, count: payments.length } });
+    return success(res, { payments, summary: { byCurrency, givenByCurrency, count: payments.length } });
   } catch (err) { next(err); }
 };
 
@@ -81,27 +87,25 @@ const getOutstandingReport = async (req, res, next) => {
     if (req.query.currency) filter.foreignCurrency = req.query.currency;
 
     const sales = await Sale.find(filter)
-      .populate('party', 'name country')
+      .populate('party', 'name country partyType')
       .sort({ saleDate: 1 });
 
-    // Also fetch opening balance receivables that have no linked sale
-    const obFilter = { user: req.user.id, balanceType: 'receivable' };
-    if (req.query.party) obFilter.party = req.query.party;
-    if (req.query.currency) obFilter.currency = req.query.currency;
-
-    const openingReceivables = await OpeningBalance.find(obFilter)
-      .populate('party', 'name country')
-      .sort({ effectiveDate: 1 });
-
-    const allPartyIds = [
-      ...sales.map(s => s.party?._id || s.party),
-      ...openingReceivables.map(ob => ob.party?._id || ob.party),
-    ].filter(Boolean);
-
-    const { saleOffsets, obOffsets } = await accountingService.getPartyPayableOffsetsBatch(req.user.id, allPartyIds);
+    // Also fetch opening balance receivables with remaining due (subtracting payable offsets AND payment settlements)
+    const [obOutstandings, { saleOffsets }] = await Promise.all([
+      accountingService.getOpeningBalanceOutstandings(
+        req.user.id,
+        req.query.party || null,
+        req.query.currency || null
+      ),
+      accountingService.getPartyPayableOffsetsBatch(
+        req.user.id,
+        sales.map(s => s.party?._id || s.party).filter(Boolean)
+      ),
+    ]);
 
     const result = [];
     for (const sale of sales) {
+      if (sale.party?.partyType === 'exchange') continue;
       const outstanding = await accountingService.getSaleOutstanding(sale._id, saleOffsets[String(sale._id)] || 0);
       // Include invoices with any outstanding balance (foreign or INR)
       if (outstanding.outstandingForeign > 0.01 || outstanding.outstandingINR > 0.01) {
@@ -109,12 +113,11 @@ const getOutstandingReport = async (req, res, next) => {
       }
     }
 
-    for (const ob of openingReceivables) {
-      const obOffset = obOffsets[String(ob._id)] || 0;
-      const remainingAmount = Math.max(0, decimal.round2(decimal.subtract(ob.amount, obOffset)));
-      if (remainingAmount <= 0.01) continue;
-
-      // Represent the opening balance as a synthetic invoice entry
+    for (const item of obOutstandings) {
+      if (item.remaining <= 0.01) continue;
+      const ob = item.ob;
+      // Exclude central (no party) and exchange party opening balances from Sales Outstanding
+      if (!ob.party || ob.party.partyType === 'exchange') continue;
       const isForeign = ob.currency && ob.currency !== 'INR';
       result.push({
         sale: {
@@ -122,16 +125,16 @@ const getOutstandingReport = async (req, res, next) => {
           party: ob.party,
           saleDate: ob.effectiveDate,
           invoiceNumber: 'OB-' + ob._id.toString().slice(-6).toUpperCase(),
-          productName: 'Opening Balance',
+          productName: ob.description ? `Opening Balance (${ob.description})` : 'Opening Balance',
           saleAmountINR: isForeign ? 0 : ob.amount,
           saleAmountForeign: isForeign ? ob.amount : 0,
           foreignCurrency: ob.currency,
-          status: obOffset > 0.01 ? 'partial' : 'active',
+          status: (item.paidAmount > 0.01 || item.payableOffset > 0.01) ? 'partial' : 'active',
           isOpeningBalance: true,
         },
         outstanding: {
-          outstandingINR: isForeign ? 0 : remainingAmount,
-          outstandingForeign: isForeign ? remainingAmount : 0,
+          outstandingINR: isForeign ? 0 : item.remaining,
+          outstandingForeign: isForeign ? item.remaining : 0,
           foreignCurrency: ob.currency,
         }
       });
@@ -141,47 +144,130 @@ const getOutstandingReport = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
-// @desc    Profit report
+// @desc    Profit report (supports tillDate/endDate, startDate, single party, or multiple parties)
 // @route   GET /api/reports/profit
 const getProfitReport = async (req, res, next) => {
   try {
     const userObjectId = new mongoose.Types.ObjectId(req.user.id);
     const matchFilter = { user: userObjectId, status: { $ne: 'cancelled' } };
-    if (req.query.startDate || req.query.endDate) {
+
+    const endVal = req.query.tillDate || req.query.endDate;
+    if (req.query.startDate || endVal) {
       matchFilter.saleDate = {};
-      if (req.query.startDate) matchFilter.saleDate.$gte = new Date(req.query.startDate);
-      if (req.query.endDate) matchFilter.saleDate.$lte = new Date(req.query.endDate);
+      if (req.query.startDate) {
+        matchFilter.saleDate.$gte = new Date(req.query.startDate);
+      }
+      if (endVal) {
+        const endDateObj = endVal.length === 10 ? new Date(`${endVal}T23:59:59.999Z`) : new Date(endVal);
+        matchFilter.saleDate.$lte = endDateObj;
+      }
     }
-    // Apply party filter if provided
-    if (req.query.party) {
+
+    // Apply single or multiple party filter
+    if (req.query.parties) {
+      const rawList = Array.isArray(req.query.parties)
+        ? req.query.parties
+        : String(req.query.parties).split(',').map(s => s.trim()).filter(Boolean);
+      const validIds = rawList.filter(id => mongoose.Types.ObjectId.isValid(id)).map(id => new mongoose.Types.ObjectId(id));
+      if (validIds.length > 0) {
+        matchFilter.party = { $in: validIds };
+      }
+    } else if (req.query.party && mongoose.Types.ObjectId.isValid(req.query.party)) {
       matchFilter.party = new mongoose.Types.ObjectId(req.query.party);
     }
 
-    const profitByParty = await Sale.aggregate([
-      { $match: matchFilter },
-      {
-        $group: {
-          _id: '$party',
-          totalSalesINR: { $sum: '$saleAmountINR' },
-          totalProfitINR: { $sum: '$estimatedProfitINR' },
-          totalSalesForeign: { $sum: '$saleAmountForeign' },
-          totalProfitForeign: { $sum: '$estimatedProfitForeign' },
-          count: { $sum: 1 }
-        }
-      },
-      { $lookup: { from: 'parties', localField: '_id', foreignField: '_id', as: 'party' } },
-      // FIX: correct option is preserveNullAndEmptyArrays (was preserveNullAndEmpty which is invalid
-      // and caused $unwind to silently drop all documents)
-      { $unwind: { path: '$party', preserveNullAndEmptyArrays: true } },
-      { $sort: { totalProfitForeign: -1 } }
-    ]);
+    const sales = await Sale.find(matchFilter)
+      .populate('party', 'name country preferredCurrency')
+      .sort({ saleDate: -1, createdAt: -1 });
 
-    const totalProfitINR = profitByParty.reduce((s, x) => decimal.add(s, x.totalProfitINR || 0), 0);
-    const totalProfitUSD = profitByParty.reduce((s, x) => decimal.add(s, x.totalProfitForeign || 0), 0);
-    const totalSalesINR = profitByParty.reduce((s, x) => decimal.add(s, x.totalSalesINR || 0), 0);
-    const totalSalesForeign = profitByParty.reduce((s, x) => decimal.add(s, x.totalSalesForeign || 0), 0);
+    const byPartyMap = {};
+    const profitByCurrency = {};
+    let totalProfitINR = 0;
+    let totalProfitUSD = 0;
+    let totalSalesINR = 0;
+    let totalSalesForeign = 0;
+
+    for (const s of sales) {
+      const pid = s.party?._id ? String(s.party._id) : 'unknown';
+      const curr = (s.foreignCurrency && s.foreignCurrency !== 'INR' && s.saleAmountForeign > 0)
+        ? s.foreignCurrency
+        : 'INR';
+      const saleVal = curr === 'INR' ? (s.saleAmountINR || 0) : (s.saleAmountForeign || 0);
+      const profitVal = curr === 'INR' ? (s.estimatedProfitINR || 0) : (s.estimatedProfitForeign || 0);
+
+      if (!byPartyMap[pid]) {
+        byPartyMap[pid] = {
+          _id: s.party?._id || null,
+          party: s.party || { name: 'Unknown', country: '-' },
+          totalSalesINR: 0,
+          totalProfitINR: 0,
+          totalSalesForeign: 0,
+          totalProfitForeign: 0,
+          count: 0,
+          byCurrency: {}
+        };
+      }
+      const pEntry = byPartyMap[pid];
+      pEntry.totalSalesINR = decimal.add(pEntry.totalSalesINR, s.saleAmountINR || 0);
+      pEntry.totalProfitINR = decimal.add(pEntry.totalProfitINR, s.estimatedProfitINR || 0);
+      pEntry.totalSalesForeign = decimal.add(pEntry.totalSalesForeign, s.saleAmountForeign || 0);
+      pEntry.totalProfitForeign = decimal.add(pEntry.totalProfitForeign, s.estimatedProfitForeign || 0);
+      pEntry.count += 1;
+
+      if (!pEntry.byCurrency[curr]) {
+        pEntry.byCurrency[curr] = { totalSales: 0, totalProfit: 0, count: 0 };
+      }
+      pEntry.byCurrency[curr].totalSales = decimal.add(pEntry.byCurrency[curr].totalSales, saleVal);
+      pEntry.byCurrency[curr].totalProfit = decimal.add(pEntry.byCurrency[curr].totalProfit, profitVal);
+      pEntry.byCurrency[curr].count += 1;
+
+      if (!profitByCurrency[curr]) {
+        profitByCurrency[curr] = { totalSales: 0, totalProfit: 0, count: 0 };
+      }
+      profitByCurrency[curr].totalSales = decimal.add(profitByCurrency[curr].totalSales, saleVal);
+      profitByCurrency[curr].totalProfit = decimal.add(profitByCurrency[curr].totalProfit, profitVal);
+      profitByCurrency[curr].count += 1;
+
+      totalSalesINR = decimal.add(totalSalesINR, s.saleAmountINR || 0);
+      totalProfitINR = decimal.add(totalProfitINR, s.estimatedProfitINR || 0);
+      totalSalesForeign = decimal.add(totalSalesForeign, s.saleAmountForeign || 0);
+      totalProfitUSD = decimal.add(totalProfitUSD, s.estimatedProfitForeign || 0);
+    }
+
+    const profitByParty = Object.values(byPartyMap)
+      .map(p => {
+        const roundedByCurr = {};
+        Object.entries(p.byCurrency).forEach(([c, v]) => {
+          roundedByCurr[c] = {
+            totalSales: decimal.round2(v.totalSales),
+            totalProfit: decimal.round2(v.totalProfit),
+            count: v.count
+          };
+        });
+        return {
+          ...p,
+          totalSalesINR: decimal.round2(p.totalSalesINR),
+          totalProfitINR: decimal.round2(p.totalProfitINR),
+          totalSalesForeign: decimal.round2(p.totalSalesForeign),
+          totalProfitForeign: decimal.round2(p.totalProfitForeign),
+          byCurrency: roundedByCurr
+        };
+      })
+      .sort((a, b) => b.totalProfitForeign - a.totalProfitForeign);
+
+    Object.keys(profitByCurrency).forEach(c => {
+      profitByCurrency[c] = {
+        totalSales: decimal.round2(profitByCurrency[c].totalSales),
+        totalProfit: decimal.round2(profitByCurrency[c].totalProfit),
+        count: profitByCurrency[c].count
+      };
+    });
+
     return success(res, {
       profitByParty,
+      profitByCurrency,
+      sales,
+      totalInvoices: sales.length,
       totalProfitINR: decimal.round2(totalProfitINR),
       totalProfitUSD: decimal.round2(totalProfitUSD),
       totalSalesINR: decimal.round2(totalSalesINR),
@@ -252,12 +338,13 @@ const getPartyStatement = async (req, res, next) => {
       });
     });
     payments.forEach(p => {
+      const isGive = p.direction === 'give';
       ledger.push({
         date: p.paymentDate,
-        type: 'Payment',
-        description: `Payment received${p.paymentMethod ? ' via ' + p.paymentMethod : ''}${p.bankReference ? ' (' + p.bankReference + ')' : ''}`,
-        debit: 0,
-        credit: p.amountReceived,
+        type: isGive ? 'Give Payment' : 'Receive Payment',
+        description: `${isGive ? 'Payment given' : 'Payment received'}${p.paymentMethod ? ' via ' + p.paymentMethod : ''}${p.bankReference ? ' (' + p.bankReference + ')' : ''}`,
+        debit: isGive ? p.amountReceived : 0,
+        credit: isGive ? 0 : p.amountReceived,
         currency: p.currency,
         reference: p.bankReference || '',
         isAdvance: p.isAdvance,
@@ -293,9 +380,10 @@ const exportCSV = async (req, res, next) => {
       const filter = { user: req.user.id, isReversed: false };
       if (req.query.startDate || req.query.endDate) Object.assign(filter, buildDateFilter('paymentDate', req.query.startDate, req.query.endDate));
       const payments = await Payment.find(filter).populate('party', 'name country').sort({ paymentDate: -1 });
-      headers = ['Date', 'Party', 'Country', 'Amount', 'Currency', 'Method', 'Reference', 'Is Advance'];
+      headers = ['Date', 'Direction', 'Party', 'Country', 'Amount', 'Currency', 'Method', 'Reference', 'Is Advance'];
       rows = payments.map(p => [
         p.paymentDate.toISOString().split('T')[0],
+        p.direction === 'give' ? 'Give' : 'Receive',
         p.party?.name, p.party?.country,
         p.amountReceived, p.currency, p.paymentMethod, p.bankReference || '', p.isAdvance ? 'Yes' : 'No'
       ]);

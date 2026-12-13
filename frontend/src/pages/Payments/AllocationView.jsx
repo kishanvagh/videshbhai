@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import toast from 'react-hot-toast';
-import { Layers, Plus, Undo2, AlertCircle } from 'lucide-react';
+import { Layers, Plus, Undo2 } from 'lucide-react';
 import Modal from '../../components/UI/Modal';
 import ConfirmDialog from '../../components/UI/ConfirmDialog';
 import LoadingSpinner from '../../components/UI/LoadingSpinner';
@@ -49,6 +49,9 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
   const currentTotalAllocated = allocations.reduce(
     (sum, a) => sum + (parseFloat(a.allocatedAmount ?? a.amount ?? 0)),
     0
+  ) + (payment?.openingBalanceAllocations || []).reduce(
+    (sum, oa) => sum + (parseFloat(oa.allocatedAmount ?? 0)),
+    0
   );
   const unallocatedBalance = Math.max(0, totalReceived - currentTotalAllocated);
   const selInvoice = outstandingInvoices.find((i) => i._id === selectedInvoiceId);
@@ -59,8 +62,6 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
       setExchangeRateInput('');
       const partyId = payment.party?._id || payment.party;
       const res = await getOutstandingByParty(partyId);
-      // Show invoices in EVERY currency (not just the payment currency) so a
-      // foreign-currency payment can be matched to invoices too.
       const list = flattenOutstandingInvoices(res.data.data || res.data || [], '');
       setOutstandingInvoices(list);
       if (list.length > 0) {
@@ -89,7 +90,6 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
     const selInvoice = outstandingInvoices.find((i) => i._id === selectedInvoiceId);
     const isCross = selInvoice && selInvoice.currency && selInvoice.currency !== currency;
 
-    // Cross-currency (payment currency differs from invoice currency) needs a rate.
     if (isCross) {
       const rate = parseFloat(exchangeRateInput) || 0;
       if (rate <= 0) {
@@ -157,36 +157,36 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
       <Modal isOpen={isOpen} onClose={onClose} title="Payment Invoice Allocations" size="lg">
         <div className="space-y-5 text-sm">
           {/* Header Summary */}
-          <div className="p-4 rounded-xl bg-gray-50 border border-gray-200 grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/80 grid grid-cols-2 sm:grid-cols-4 gap-3.5 tabular-nums">
             <div>
-              <p className="text-xs text-gray-500">Customer</p>
-              <p className="font-bold text-slate-800">{payment?.party?.name || 'Customer'}</p>
+              <p className="text-[11px] uppercase tracking-wide font-semibold text-slate-400">Customer</p>
+              <p className="font-semibold text-slate-900 mt-0.5">{payment?.party?.name || 'Customer'}</p>
             </div>
             <div>
-              <p className="text-xs text-gray-500">Payment Date</p>
-              <p className="font-semibold text-slate-700">{formatDate(payment?.paymentDate)}</p>
+              <p className="text-[11px] uppercase tracking-wide font-semibold text-slate-400">Payment Date</p>
+              <p className="font-medium text-slate-700 mt-0.5">{formatDate(payment?.paymentDate)}</p>
             </div>
             <div>
-              <p className="text-xs text-gray-500">Total Received</p>
-              <p className="font-bold text-slate-800">{formatCurrency(totalReceived, currency)}</p>
+              <p className="text-[11px] uppercase tracking-wide font-semibold text-slate-400">Total Received</p>
+              <p className="font-bold text-slate-900 mt-0.5">{formatCurrency(totalReceived, currency)}</p>
             </div>
             <div>
-              <p className="text-xs text-gray-500">Unallocated Advance</p>
-              <p className="font-bold text-purple-700">{formatCurrency(unallocatedBalance, currency)}</p>
+              <p className="text-[11px] uppercase tracking-wide font-semibold text-slate-400">Unallocated Advance</p>
+              <p className="font-bold text-violet-700 mt-0.5">{formatCurrency(unallocatedBalance, currency)}</p>
             </div>
           </div>
 
           {/* Allocation Action */}
-          <div className="flex items-center justify-between">
-            <h3 className="font-bold text-slate-800 flex items-center gap-2">
-              <Layers size={16} className="text-gold-500" />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold text-slate-900 flex items-center gap-2">
+              <Layers size={16} className="text-gold-600" />
               Allocated Invoices
             </h3>
             {unallocatedBalance > 0 && !isAdding && (
               <button
                 type="button"
                 onClick={handleOpenAdd}
-                className="btn-primary text-xs py-1.5 flex items-center gap-1"
+                className="btn-primary text-xs py-1.5"
               >
                 <Plus size={14} /> Allocate Advance ({formatCurrency(unallocatedBalance, currency)})
               </button>
@@ -195,8 +195,8 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
 
           {/* Add Allocation Form */}
           {isAdding && (
-            <form onSubmit={handleCreateNewAllocation} className="p-4 rounded-xl bg-gold-50/50 border border-gold-200 space-y-3">
-              <h4 className="text-xs font-bold text-gold-900 uppercase tracking-wide">
+            <form onSubmit={handleCreateNewAllocation} className="p-4 rounded-xl bg-gold-50/60 border border-gold-200 space-y-3">
+              <h4 className="text-xs font-semibold text-gold-900 uppercase tracking-wide">
                 Allocate Advance to Pending Invoice
               </h4>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -229,7 +229,7 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
                     type="number"
                     step="0.01"
                     max={unallocatedBalance}
-                    className="input text-xs font-semibold"
+                    className="input text-xs font-semibold tabular-nums"
                     value={newAllocAmount}
                     onChange={(e) => setNewAllocAmount(e.target.value)}
                     required
@@ -238,23 +238,23 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
               </div>
 
               {selInvoice && selInvoice.currency && selInvoice.currency !== currency && (
-                <div className="p-3 rounded-lg border border-amber-200 bg-amber-50/50 space-y-2">
+                <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/70 space-y-2">
                   <p className="text-xs font-semibold text-amber-800">
                     Cross-currency: this invoice is in <b>{selInvoice.currency}</b> but the payment is in <b>{currency}</b>.
                     Enter how many {selInvoice.currency} equals 1 {currency}.
                   </p>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <label className="label text-xs mb-0">1 {currency} =</label>
                     <input
                       type="number"
                       step="0.0001"
                       min="0"
                       placeholder="e.g. 1.12"
-                      className="input font-semibold w-32"
+                      className="input font-semibold w-32 tabular-nums"
                       value={exchangeRateInput}
                       onChange={(e) => setExchangeRateInput(e.target.value)}
                     />
-                    <span className="text-xs text-gray-600">{selInvoice.currency}</span>
+                    <span className="text-xs text-slate-600">{selInvoice.currency}</span>
                   </div>
                   {parseFloat(exchangeRateInput) > 0 && parseFloat(newAllocAmount) > 0 && (
                     <p className="text-xs text-amber-800">
@@ -269,14 +269,14 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
                 <button
                   type="button"
                   onClick={() => setIsAdding(false)}
-                  className="btn-secondary text-xs py-1"
+                  className="btn-secondary text-xs py-1.5"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={savingAlloc}
-                  className="btn-primary text-xs py-1 flex items-center gap-1.5"
+                  className="btn-primary text-xs py-1.5"
                 >
                   {savingAlloc && <LoadingSpinner size="sm" />}
                   Confirm Allocation
@@ -286,9 +286,9 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
           )}
 
           {/* Table */}
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs bg-white rounded-lg border border-gray-100 overflow-hidden">
-              <thead className="bg-gray-50 border-b border-gray-100 uppercase font-semibold text-gray-500">
+          <div className="overflow-x-auto rounded-xl border border-slate-200/80">
+            <table className="w-full text-left text-xs bg-white">
+              <thead className="bg-slate-50 border-b border-slate-200/70 uppercase font-semibold text-slate-500">
                 <tr>
                   <th className="py-2.5 px-3">Invoice #</th>
                   <th className="py-2.5 px-3">Sale Date</th>
@@ -298,10 +298,10 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
                   <th className="py-2.5 px-3 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-100">
+              <tbody className="divide-y divide-slate-100">
                 {loading ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-gray-400">
+                    <td colSpan={6} className="py-8 text-center text-slate-400">
                       <LoadingSpinner size="sm" className="mx-auto mb-1" />
                       Loading allocations...
                     </td>
@@ -311,17 +311,17 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
                     const sale = alloc.sale || {};
                     const isRev = alloc.status === 'reversed';
                     return (
-                      <tr key={alloc._id} className={isRev ? 'opacity-50 bg-gray-50' : 'hover:bg-gray-50'}>
-                        <td className="py-2.5 px-3 font-semibold text-slate-800 font-mono">
+                      <tr key={alloc._id} className={isRev ? 'opacity-50 bg-slate-50' : 'hover:bg-slate-50/80'}>
+                        <td className="py-2.5 px-3 font-semibold text-slate-900 font-mono">
                           {sale.invoiceNumber || (typeof alloc.sale === 'string' ? alloc.sale : 'N/A')}
                         </td>
-                        <td className="py-2.5 px-3 text-gray-500">
+                        <td className="py-2.5 px-3 text-slate-500">
                           {formatDate(sale.saleDate || alloc.createdAt)}
                         </td>
                         <td className="py-2.5 px-3 text-slate-700">
-                          {sale.productName || '-'}
+                          {sale.productName || '—'}
                         </td>
-                        <td className="py-2.5 px-3 text-right font-bold text-slate-800">
+                        <td className="py-2.5 px-3 text-right font-bold text-slate-900 tabular-nums">
                           {formatCurrency(alloc.allocatedAmount ?? alloc.amount, currency)}
                         </td>
                         <td className="py-2.5 px-3 text-center">
@@ -332,7 +332,7 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
                             <button
                               type="button"
                               onClick={() => setAllocationToReverse(alloc)}
-                              className="text-red-500 hover:text-red-700 font-medium p-1 hover:bg-red-50 rounded transition-colors"
+                              className="text-red-500 hover:text-red-700 font-medium p-1.5 hover:bg-red-50 rounded-lg transition-colors"
                               title="Reverse this allocation"
                             >
                               <Undo2 size={14} />
@@ -344,7 +344,7 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
                   })
                 ) : (
                   <tr>
-                    <td colSpan={6} className="py-6 text-center text-gray-400">
+                    <td colSpan={6} className="py-8 text-center text-slate-400">
                       No invoices currently matched. Entire payment sits as unallocated credit.
                     </td>
                   </tr>
@@ -353,7 +353,7 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
             </table>
           </div>
 
-          <div className="flex justify-end pt-3 border-t border-gray-100">
+          <div className="flex justify-end pt-3 border-t border-slate-100">
             <button onClick={onClose} className="btn-secondary text-xs">
               Close
             </button>

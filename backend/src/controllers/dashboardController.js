@@ -34,12 +34,20 @@ const getPartyTable = async (req, res, next) => {
     if (req.query.currency) filter.preferredCurrency = req.query.currency;
     if (req.query.search) filter.name = { $regex: req.query.search, $options: 'i' };
 
-    const parties = await Party.find(filter).select('name country preferredCurrency email phone');
+    const parties = await Party.find(filter).select('name country preferredCurrency email phone partyType');
     const partyIds = parties.map(p => p._id);
-    if (parties.length === 0) return success(res, { rows: [], total: 0 });
+    if (parties.length === 0) {
+      return success(res, { rows: [], total: 0, salesPartyOverview: [], exchangePartyOverview: [] });
+    }
 
-    // Batched balances for ALL parties (avoids the previous N+1 query loop)
-    const balMap = await accountingService.getAllPartyBalances(userId, partyIds);
+    const salesPartyDocs = parties.filter(p => !p.partyType || p.partyType === 'sales');
+    const exchangePartyDocs = parties.filter(p => p.partyType === 'exchange');
+
+    // Batched balances for sales parties and exchange dues for exchange parties
+    const [balMap, exchangeDuesMap] = await Promise.all([
+      accountingService.getAllPartyBalances(userId, partyIds),
+      accountingService.getAllExchangePartyDues(userId, exchangePartyDocs),
+    ]);
 
     // All non-cancelled sales for all parties (single query)
     const allSales = await Sale.find({
@@ -136,7 +144,45 @@ const getPartyTable = async (req, res, next) => {
       });
     }
 
-    return success(res, { rows, total: rows.length });
+    const salesPartyOverview = salesPartyDocs.map(party => {
+      const k = key(party._id);
+      const balances = balMap[k] || [];
+      const toReceive = [];
+      const toGive = [];
+      balances.forEach(b => {
+        if ((b.outstanding || 0) > 0.01) {
+          toReceive.push({ currency: b.currency, amount: decimal.round2(b.outstanding) });
+        }
+        if ((b.payableDue || 0) > 0.01) {
+          toGive.push({ currency: b.currency, amount: decimal.round2(b.payableDue), type: 'payable' });
+        }
+        if ((b.advance || 0) > 0.01) {
+          toGive.push({ currency: b.currency, amount: decimal.round2(b.advance), type: 'advance' });
+        }
+      });
+      return {
+        party: { _id: party._id, name: party.name, country: party.country, preferredCurrency: party.preferredCurrency },
+        toReceive,
+        toGive,
+      };
+    });
+
+    const exchangePartyOverview = exchangePartyDocs.map(party => {
+      const k = key(party._id);
+      const dues = exchangeDuesMap[k] || { currencyGivenDue: [], inrReceiveDue: { dueINR: 0 } };
+      const toGive = (dues.currencyGivenDue || [])
+        .filter(d => (d.due || 0) > 0.01)
+        .map(d => ({ currency: d.currency, amount: decimal.round2(d.due) }));
+      const dueINR = decimal.round2(dues.inrReceiveDue?.dueINR || 0);
+      const toReceive = dueINR > 0.01 ? [{ currency: 'INR', amount: dueINR }] : [];
+      return {
+        party: { _id: party._id, name: party.name, country: party.country, preferredCurrency: party.preferredCurrency },
+        toGive,
+        toReceive,
+      };
+    });
+
+    return success(res, { rows, total: rows.length, salesPartyOverview, exchangePartyOverview });
   } catch (err) {
     next(err);
   }

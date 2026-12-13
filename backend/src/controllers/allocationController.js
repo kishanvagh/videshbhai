@@ -68,23 +68,76 @@ const createAllocation = async (req, res, next) => {
     if (payment.isReversed) {
       return error(res, 'Cannot allocate from a reversed payment', 400);
     }
+    if (payment.direction === 'give') {
+      return error(res, 'Cannot allocate an outgoing Give payment to a sale invoice', 400);
+    }
 
-    // Calculate unallocated payment balance
+    // Calculate unallocated payment balance (subtracting both sale allocations and opening balance allocations)
     const existingAllocations = await PaymentAllocation.find({
       payment: payment._id,
       isReversed: false
     });
-    const currentAllocated = existingAllocations.reduce((sum, a) => decimal.add(sum, a.allocatedAmount), 0);
+    const saleAllocated = existingAllocations.reduce((sum, a) => decimal.add(sum, a.allocatedAmount), 0);
+    const obAllocated = (payment.openingBalanceAllocations || []).reduce((sum, oa) => decimal.add(sum, oa.allocatedAmount || 0), 0);
+    const currentAllocated = decimal.add(saleAllocated, obAllocated);
     const unallocated = decimal.subtract(payment.amountReceived, currentAllocated);
 
     if (numericAmount > unallocated + 0.01) {
       return error(res, `Allocated amount (${numericAmount}) exceeds unallocated payment balance (${decimal.round2(unallocated)})`, 400);
     }
 
-    // 2. Validate Sale
+    // Also ensure returned advance payments cannot be re-allocated
+    const advInfo = await accountingService.getPartyAvailableAdvance(req.user.id, payment.party, payment.currency);
+    const partyAvailAdv = advInfo.availableInCurrency || 0;
+    if (numericAmount > partyAvailAdv + 0.01) {
+      return error(res, `Allocated amount (${numericAmount}) exceeds party's remaining available advance (${partyAvailAdv} ${payment.currency})`, 400);
+    }
+
+    // 2. Validate Sale (or OpeningBalance fallback if allocating to an OB)
     const sale = await Sale.findOne({ _id: saleId, user: req.user.id });
     if (!sale) {
-      return error(res, 'Sale not found', 404);
+      const obOutstandings = await accountingService.getOpeningBalanceOutstandings(req.user.id, payment.party);
+      const obInfo = obOutstandings.find(item => String(item.ob._id) === String(saleId));
+      if (!obInfo) {
+        return error(res, 'Sale or opening balance not found', 404);
+      }
+
+      const isCrossOB = Boolean(isCrossCurrency) || (payment.currency !== obInfo.currency);
+      let settledOB = numericAmount;
+      let rateOB = exchangeRateUsed ? parseFloat(exchangeRateUsed) : null;
+      if (isCrossOB) {
+        if (!rateOB && !settlementAmountInSaleCurrency) {
+          return error(res, 'Cross-currency allocation requires exchangeRateUsed or settlementAmountInSaleCurrency', 400);
+        }
+        if (settlementAmountInSaleCurrency) {
+          settledOB = parseFloat(settlementAmountInSaleCurrency);
+        } else if (rateOB) {
+          settledOB = decimal.multiply(numericAmount, rateOB);
+        }
+      }
+      if (settledOB > obInfo.remaining + 0.01) {
+        return error(res, `Settlement amount (${decimal.round2(settledOB)} ${obInfo.currency}) exceeds opening balance due (${obInfo.remaining} ${obInfo.currency})`, 400);
+      }
+
+      payment.openingBalanceAllocations.push({
+        openingBalance: obInfo.ob._id,
+        allocatedAmount: decimal.round2(numericAmount),
+        currency: obInfo.currency,
+        isCrossCurrency: isCrossOB,
+        exchangeRateUsed: rateOB,
+        settlementAmountInOBCurrency: decimal.round2(settledOB),
+      });
+      await payment.save();
+      await accountingService.recalculatePartySalesStatus(req.user.id, payment.party);
+
+      return success(res, {
+        allocation: {
+          _id: `ob-${obInfo.ob._id}`,
+          allocatedAmount: decimal.round2(numericAmount),
+          isOpeningBalance: true,
+        },
+        saleStatus: obInfo.remaining - settledOB <= 0.01 ? 'settled' : 'partial'
+      }, 'Payment allocated to opening balance successfully', 201);
     }
     if (sale.status === 'cancelled') {
       return error(res, 'Cannot allocate payment to a cancelled sale', 400);
