@@ -421,6 +421,8 @@ export default function PartyDetail() {
                                 className={`text-xs font-medium px-2 py-0.5 rounded-full whitespace-nowrap ${
                                   entry.type === 'rate_cut' ? 'bg-violet-50 text-violet-700' :
                                   entry.type === 'payment_given' ? 'bg-amber-50 text-amber-700' :
+                                  entry.type === 'rate_cut_return' ? 'bg-blue-50 text-blue-700' :
+                                  entry.type === 'currency_returned' ? 'bg-blue-50 text-blue-700' :
                                   entry.type === 'payment_received' ? 'bg-emerald-50 text-emerald-700' :
                                   entry.type === 'exchange_installment' ? 'bg-orange-50 text-orange-600' :
                                   entry.type === 'opening_balance' ? 'bg-yellow-50 text-yellow-700' :
@@ -429,12 +431,19 @@ export default function PartyDetail() {
                               >
                                 {entry.type === 'rate_cut' ? 'Rate-Cut' :
                                  entry.type === 'payment_given' ? 'Give Currency' :
+                                 entry.type === 'rate_cut_return' ? 'Rate-Cut Return' :
+                                 entry.type === 'currency_returned' ? 'Currency Returned' :
                                  entry.type === 'payment_received' ? 'Receive INR' :
                                  entry.type === 'opening_balance' ? 'Opening Bal.' : entry.type}
                               </span>
                             </td>
                             <td className="py-3 px-3 text-slate-700 max-w-xs">{entry.description}</td>
                             <td className="py-3 px-3 text-right bg-amber-50/20 tabular-nums whitespace-nowrap">
+                              {entry.type === 'rate_cut_return' && (entry.amountForeign || 0) > 0 && (
+                                <div className="text-xs font-semibold text-blue-700">
+                                  Returned {formatCurrency(entry.amountForeign, entry.currency)}
+                                </div>
+                              )}
                               {cgDelta !== 0 && entry.currency !== 'INR' && (
                                 <div className={`text-xs font-semibold ${cgDelta > 0 ? 'text-amber-700' : 'text-blue-700'}`}>
                                   {cgDelta > 0 ? '+' : ''}{formatCurrency(cgDelta, entry.currency)}
@@ -442,8 +451,10 @@ export default function PartyDetail() {
                               )}
                               <div className="text-xs font-bold text-slate-900">
                                 {dueEntries.length > 0 ? dueEntries.map(([curr, val]) => (
-                                  <div key={curr}>
-                                    Due: {formatCurrency(val, curr)}
+                                  <div key={curr} className={val < -0.01 ? 'text-violet-700' : ''}>
+                                    {val < -0.01
+                                      ? `Excess: ${formatCurrency(Math.abs(val), curr)}`
+                                      : `Due: ${formatCurrency(val, curr)}`}
                                   </div>
                                 )) : '—'}
                               </div>
@@ -741,7 +752,24 @@ export default function PartyDetail() {
                                     {isExchangeParty ? 'Currency Given' : 'Advance Returned'}
                                   </span>
                                 ) : isExchangeParty ? (
-                                  <span className="text-xs bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full">INR Received</span>
+                                  <div className="space-y-0.5">
+                                    <span
+                                      className={`text-xs px-2 py-0.5 rounded-full ${
+                                        p.currency !== 'INR'
+                                          ? (p.rateCutReturn?.isRateCutReturn ? 'bg-blue-50 text-blue-700' : 'bg-violet-50 text-violet-700')
+                                          : 'bg-emerald-50 text-emerald-700'
+                                      }`}
+                                    >
+                                      {p.currency !== 'INR'
+                                        ? (p.rateCutReturn?.isRateCutReturn ? 'Rate-Cut Return' : 'Currency Returned')
+                                        : 'INR Received'}
+                                    </span>
+                                    {p.rateCutReturn?.isRateCutReturn && (p.rateCutReturn?.inrReduction || 0) > 0 && (
+                                      <div className="text-[10px] text-blue-700 font-medium">
+                                        INR Due -{formatINR(p.rateCutReturn.inrReduction)}
+                                      </div>
+                                    )}
+                                  </div>
                                 ) : p.isAdvance ? (
                                   <span className="text-xs bg-violet-50 text-violet-700 px-2 py-0.5 rounded-full">Advance</span>
                                 ) : (

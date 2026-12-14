@@ -509,6 +509,7 @@ export default function Payments() {
                       const cgList = row.currencyGivenDue || [];
                       const inrDue = row.inrReceiveDue?.dueINR || 0;
                       const firstDueCurr = cgList.find((c) => c.due > 0.01)?.currency || cgList[0]?.currency || 'USD';
+                      const excessItems = cgList.filter((c) => (c.excessGiven || 0) > 0.01);
                       return (
                         <tr key={row.party._id} className="hover:bg-slate-50/80 transition-colors">
                           <td className="py-3 px-3 font-semibold text-slate-900 whitespace-nowrap">
@@ -523,13 +524,20 @@ export default function Payments() {
                             ) : (
                               <div className="space-y-1">
                                 {cgList.map((d) => (
-                                  <div key={d.currency} className="text-xs">
-                                    <span className={`font-bold ${d.due > 0.01 ? 'text-amber-700' : 'text-emerald-700'}`}>
-                                      {formatCurrency(d.due, d.currency)}
-                                    </span>
-                                    <span className="text-slate-400 ml-1">
-                                      (of {formatCurrency(d.totalDecided, d.currency)})
-                                    </span>
+                                  <div key={d.currency} className="text-xs space-y-0.5">
+                                    <div>
+                                      <span className={`font-bold ${d.due > 0.01 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                                        {formatCurrency(d.due, d.currency)}
+                                      </span>
+                                      <span className="text-slate-400 ml-1">
+                                        (of {formatCurrency(d.totalDecided, d.currency)})
+                                      </span>
+                                    </div>
+                                    {(d.excessGiven || 0) > 0.01 && (
+                                      <div className="text-[11px] font-semibold text-violet-700">
+                                        Excess / Advance Given: +{formatCurrency(d.excessGiven, d.currency)}
+                                      </div>
+                                    )}
                                   </div>
                                 ))}
                               </div>
@@ -553,6 +561,15 @@ export default function Payments() {
                               >
                                 Give Currency
                               </button>
+                              {excessItems.map((exItem) => (
+                                <button
+                                  key={exItem.currency}
+                                  onClick={() => handleOpenPaymentModal('receive', row.party._id, exItem.currency)}
+                                  className="text-xs font-semibold px-3 py-1.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl transition-colors shadow-sm"
+                                >
+                                  Receive {exItem.currency}
+                                </button>
+                              ))}
                               <button
                                 onClick={() => handleOpenPaymentModal('receive', row.party._id, 'INR')}
                                 className="text-xs font-semibold px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl transition-colors shadow-sm"
@@ -670,9 +687,26 @@ export default function Payments() {
                                 {isExchange ? 'Currency Given' : 'Advance Returned'}
                               </span>
                             ) : isExchange ? (
-                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
-                                Exchange INR
-                              </span>
+                              <div className="space-y-0.5">
+                                <span
+                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ring-1 ring-inset ${
+                                    cur !== 'INR'
+                                      ? (p.rateCutReturn?.isRateCutReturn
+                                          ? 'bg-blue-50 text-blue-700 ring-blue-600/20'
+                                          : 'bg-violet-50 text-violet-700 ring-violet-600/15')
+                                      : 'bg-emerald-50 text-emerald-700 ring-emerald-600/20'
+                                  }`}
+                                >
+                                  {cur !== 'INR'
+                                    ? (p.rateCutReturn?.isRateCutReturn ? 'Rate-Cut Return' : 'Excess Currency Returned')
+                                    : 'Exchange INR'}
+                                </span>
+                                {p.rateCutReturn?.isRateCutReturn && (p.rateCutReturn?.inrReduction || 0) > 0 && (
+                                  <div className="text-[10px] text-blue-700 font-medium">
+                                    INR Due -{formatINR(p.rateCutReturn.inrReduction)}
+                                  </div>
+                                )}
+                              </div>
                             ) : unalloc > 0 ? (
                               <div className="space-y-0.5">
                                 <span className="badge-advance">Advance: {formatCurrency(unalloc, cur)}</span>

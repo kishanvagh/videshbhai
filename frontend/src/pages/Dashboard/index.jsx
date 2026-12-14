@@ -115,12 +115,17 @@ export default function Dashboard() {
   // Aggregate totals for Exchange Parties
   const exGiveTotals = {};
   let exReceiveINRTotal = 0;
+  const exReceiveForeignTotals = {};
   filteredExchangeOverview.forEach((r) => {
     r.toGive.forEach((x) => {
       exGiveTotals[x.currency] = (exGiveTotals[x.currency] || 0) + x.amount;
     });
     r.toReceive.forEach((x) => {
-      if (x.currency === 'INR') exReceiveINRTotal += x.amount;
+      if (x.currency === 'INR') {
+        exReceiveINRTotal += x.amount;
+      } else {
+        exReceiveForeignTotals[x.currency] = (exReceiveForeignTotals[x.currency] || 0) + x.amount;
+      }
     });
   });
 
@@ -373,6 +378,11 @@ export default function Dashboard() {
                     </span>
                     <span className="text-emerald-700 font-semibold">
                       Receive: {formatINR(exReceiveINRTotal)}
+                      {Object.keys(exReceiveForeignTotals).length > 0 && (
+                        <span className="text-violet-700 ml-1">
+                          + {Object.entries(exReceiveForeignTotals).map(([c, a]) => `${formatCurrency(a, c)} (Adv)`).join(' + ')}
+                        </span>
+                      )}
                     </span>
                   </div>
                 </div>
@@ -383,7 +393,7 @@ export default function Dashboard() {
                       <tr>
                         <th className="text-left py-2.5 px-4 font-semibold">Exchange Party</th>
                         <th className="text-right py-2.5 px-4 font-semibold text-amber-700">To Give (Currency)</th>
-                        <th className="text-right py-2.5 px-4 font-semibold text-emerald-700">To Receive (INR)</th>
+                        <th className="text-right py-2.5 px-4 font-semibold text-emerald-700">To Receive</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -420,10 +430,22 @@ export default function Dashboard() {
                                 <span className="text-xs text-slate-300">—</span>
                               ) : (
                                 <div className="space-y-0.5">
-                                  {row.toReceive.map((r) => (
-                                    <div key={r.currency} className="font-semibold text-emerald-700 text-xs flex items-center justify-end gap-1">
+                                  {row.toReceive.map((r, i) => (
+                                    <div
+                                      key={`${r.currency}-${i}`}
+                                      className={`font-semibold text-xs flex items-center justify-end gap-1 ${
+                                        r.currency === 'INR' ? 'text-emerald-700' : 'text-violet-700'
+                                      }`}
+                                    >
                                       <ArrowDownLeft size={12} />
-                                      {formatINR(r.amount)}
+                                      {r.currency === 'INR'
+                                        ? formatINR(r.amount)
+                                        : (
+                                          <>
+                                            {formatCurrency(r.amount, r.currency)}
+                                            <span className="text-[10px] font-normal text-slate-400">(Adv)</span>
+                                          </>
+                                        )}
                                     </div>
                                   ))}
                                 </div>

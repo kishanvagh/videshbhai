@@ -8,8 +8,8 @@ import Modal from '../../components/UI/Modal';
 import LoadingSpinner from '../../components/UI/LoadingSpinner';
 import { getParties, getParty, getPartyBalances } from '../../api/parties';
 import { createPayment, getOutstandingByParty } from '../../api/payments';
-import { getCurrencyBalances } from '../../api/exchanges';
-import { CURRENCIES, PAYMENT_METHODS, formatCurrency, formatINR } from '../../utils/formatters';
+import { getCurrencyBalances, getExchanges } from '../../api/exchanges';
+import { CURRENCIES, formatCurrency, formatINR } from '../../utils/formatters';
 
 const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -18,9 +18,6 @@ const paymentSchema = z.object({
   paymentDate: z.string().min(1, 'Payment date is required'),
   amountReceived: z.coerce.number().positive('Amount must be greater than 0'),
   currency: z.string().min(1, 'Please select currency'),
-  paymentMethod: z.string().min(1, 'Please select payment method'),
-  referenceNumber: z.string().optional(),
-  notes: z.string().optional(),
 });
 
 export default function PaymentForm({
@@ -43,12 +40,16 @@ export default function PaymentForm({
   const [targetCurrency, setTargetCurrency] = useState('');
   const [exchangeRateInput, setExchangeRateInput] = useState('');
   const [pinnedInvoice, setPinnedInvoice] = useState(null);
-  const [markAsAdvance, setMarkAsAdvance] = useState(false);
   const [extraPayments, setExtraPayments] = useState([]); // [{ currency, amount, targetCurrency, rate }]
 
   // Exchange-party dues & wallet holdings
   const [exchangeDues, setExchangeDues] = useState(null);
   const [walletBalances, setWalletBalances] = useState({});
+  const [partyRateCuts, setPartyRateCuts] = useState([]);
+  const [isRateCutReturn, setIsRateCutReturn] = useState(false);
+  const [selectedRateCutId, setSelectedRateCutId] = useState('');
+  const [inrReductionInput, setInrReductionInput] = useState('');
+  const [inrReceivedWithReturn, setInrReceivedWithReturn] = useState('');
 
   const {
     register,
@@ -59,22 +60,18 @@ export default function PaymentForm({
     formState: { errors },
   } = useForm({
     resolver: zodResolver(paymentSchema),
-    defaultValues: {
-      party: initialPartyId || '',
-      paymentDate: new Date().toISOString().split('T')[0],
-      amountReceived: '',
-      currency: initialCurrency || 'USD',
-      paymentMethod: 'bank_transfer',
-      referenceNumber: '',
-      notes: '',
-    },
-  });
+      defaultValues: {
+        party: initialPartyId || '',
+        paymentDate: new Date().toISOString().split('T')[0],
+        amountReceived: '',
+        currency: initialCurrency || 'USD',
+      },
+    });
 
   // Load parties and wallet balances on open
   useEffect(() => {
     if (isOpen) {
       setDirection(initialDirection || 'receive');
-      setMarkAsAdvance(false);
       setLoadingParties(true);
       getParties({ limit: 200 })
         .then((res) => {
@@ -103,14 +100,16 @@ export default function PaymentForm({
         paymentDate: new Date().toISOString().split('T')[0],
         amountReceived: '',
         currency: initialCurrency || (initialDirection === 'receive' ? 'USD' : 'USD'),
-        paymentMethod: 'bank_transfer',
-        referenceNumber: '',
-        notes: '',
       });
       setPinnedInvoice(null);
       setExchangeRateInput('');
       setExchangeDues(null);
       setExtraPayments([]);
+      setPartyRateCuts([]);
+      setIsRateCutReturn(false);
+      setSelectedRateCutId('');
+      setInrReductionInput('');
+      setInrReceivedWithReturn('');
     }
   }, [isOpen, initialPartyId, initialCurrency, initialDirection, reset]);
 
@@ -121,11 +120,15 @@ export default function PaymentForm({
   const selectedPartyObj = parties.find((p) => p._id === selectedPartyId) || null;
   const isExchangeParty = selectedPartyObj?.partyType === 'exchange';
 
-  // Enforce currency rules automatically when party or direction changes
+  // Set sensible default currency when party or direction changes without locking other currencies
   useEffect(() => {
     if (!isOpen || !selectedPartyObj) return;
     if (direction === 'receive' && isExchangeParty) {
-      setValue('currency', 'INR');
+      if (initialCurrency) {
+        setValue('currency', initialCurrency);
+      } else if (!payCurrency) {
+        setValue('currency', 'INR');
+      }
     } else if (direction === 'give' && isExchangeParty) {
       if (payCurrency === 'INR' || !payCurrency) {
         const pref = selectedPartyObj.preferredCurrency && selectedPartyObj.preferredCurrency !== 'INR'
@@ -167,8 +170,20 @@ export default function PaymentForm({
           }
         })
         .catch(() => setExchangeDues(null));
+
+      if (direction === 'receive') {
+        getExchanges({ party: selectedPartyId, isReversed: false, limit: 100 })
+          .then((res) => {
+            const list = res.data?.data?.exchanges || res.data?.exchanges || res.data?.data || [];
+            setPartyRateCuts(Array.isArray(list) ? list.filter((rc) => !rc.isReversed) : []);
+          })
+          .catch(() => setPartyRateCuts([]));
+      } else {
+        setPartyRateCuts([]);
+      }
     } else {
       setExchangeDues(null);
+      setPartyRateCuts([]);
       getPartyBalances(selectedPartyId)
         .then((res) => {
           const balances = res.data?.data?.balances || res.data?.balances || [];
@@ -217,12 +232,46 @@ export default function PaymentForm({
     }
   }, [isOpen, selectedPartyId, isExchangeParty, direction, initialSaleId]); // eslint-disable-line
 
+  // Sync Rate-Cut Return selector & default INR reduction for exchange party foreign-currency returns
+  useEffect(() => {
+    if (!isExchangeParty || direction !== 'receive' || !payCurrency || payCurrency === 'INR') {
+      setIsRateCutReturn(false);
+      setSelectedRateCutId('');
+      setInrReductionInput('');
+      return;
+    }
+
+    const matching = partyRateCuts.filter((rc) => rc.foreignCurrency === payCurrency);
+    const currEntry = exchangeDues?.currencyGivenDue?.find((d) => d.currency === payCurrency);
+    const hasExcessOnly = (currEntry?.excessGiven || 0) > 0.01 && (exchangeDues?.inrReceiveDue?.dueINR || 0) <= 0.01;
+
+    if (matching.length > 0) {
+      const stillValid = matching.some((rc) => String(rc._id) === String(selectedRateCutId));
+      const nextId = stillValid ? selectedRateCutId : matching[0]._id;
+      if (!stillValid) setSelectedRateCutId(nextId);
+      setIsRateCutReturn(!hasExcessOnly);
+    } else {
+      setSelectedRateCutId('');
+      setIsRateCutReturn(false);
+    }
+  }, [isExchangeParty, direction, payCurrency, selectedPartyId, partyRateCuts, exchangeDues]); // eslint-disable-line
+
+  useEffect(() => {
+    if (!isRateCutReturn || !isExchangeParty || direction !== 'receive' || payCurrency === 'INR') return;
+    const rc = partyRateCuts.find((r) => String(r._id) === String(selectedRateCutId));
+    if (rc && amountVal > 0 && (rc.exchangeRate || 0) > 0) {
+      setInrReductionInput(String(round2(amountVal * rc.exchangeRate)));
+    } else if (rc && amountVal <= 0) {
+      setInrReductionInput('');
+    }
+  }, [isRateCutReturn, selectedRateCutId, amountVal, payCurrency, partyRateCuts, isExchangeParty, direction]);
+
   const otherCurrencies = [...new Set(
     invoices.filter((i) => i.currency !== payCurrency && i.outstanding > 0).map((i) => i.currency)
   )];
   const sameCurrencyInvoices = invoices.filter((i) => i.currency === payCurrency && i.outstanding > 0);
   const noPinnedOrSameCurrency = !pinnedInvoice || pinnedInvoice.currency !== payCurrency;
-  const crossAvailable = direction === 'receive' && !isExchangeParty && !markAsAdvance && otherCurrencies.length > 0 && sameCurrencyInvoices.length === 0 && noPinnedOrSameCurrency;
+  const crossAvailable = direction === 'receive' && !isExchangeParty && otherCurrencies.length > 0 && sameCurrencyInvoices.length === 0 && noPinnedOrSameCurrency;
 
   useEffect(() => {
     const otherTotals = {};
@@ -344,14 +393,14 @@ export default function PaymentForm({
       const numericAmount = parseFloat(data.amountReceived) || 0;
       const rate = parseFloat(exchangeRateInput) || 0;
 
-      const activeExtras = (direction === 'receive' && !isExchangeParty && !markAsAdvance)
+      const activeExtras = (direction === 'receive' && !isExchangeParty)
         ? extraPayments.filter((ep) => parseFloat(ep.amount) > 0)
         : [];
 
       const simInvoices = invoices.map((inv) => ({ ...inv }));
       let primaryRes = { allocations: [], openingBalanceAllocations: [] };
 
-      if (direction === 'receive' && !isExchangeParty && !markAsAdvance) {
+      if (direction === 'receive' && !isExchangeParty) {
         const primaryTarget = pinnedInvoice
           ? pinnedInvoice.currency
           : (crossAvailable && targetCurrency && targetCurrency !== data.currency ? targetCurrency : data.currency);
@@ -365,16 +414,39 @@ export default function PaymentForm({
         );
       }
 
+      const resolvedCurrency = data.currency || ((direction === 'receive' && isExchangeParty) ? 'INR' : 'USD');
+      const usingRateCutReturn = direction === 'receive' && isExchangeParty && resolvedCurrency !== 'INR' && isRateCutReturn;
+      const inrReductionVal = usingRateCutReturn ? round2(parseFloat(inrReductionInput) || 0) : 0;
+      const pairedInrVal = usingRateCutReturn ? round2(parseFloat(inrReceivedWithReturn) || 0) : 0;
+
       const payload = {
         ...data,
-        currency: (direction === 'receive' && isExchangeParty) ? 'INR' : data.currency,
+        currency: resolvedCurrency,
+        paymentMethod: 'bank_transfer',
         direction,
-        isAdvance: direction === 'receive' && !isExchangeParty ? markAsAdvance : false,
-        bankReference: data.referenceNumber || '',
+        isAdvance: false,
         allocations: primaryRes.allocations,
         openingBalanceAllocations: primaryRes.openingBalanceAllocations,
+        ...(usingRateCutReturn ? {
+          rateCutReturn: {
+            isRateCutReturn: true,
+            exchange: selectedRateCutId || undefined,
+            inrReduction: inrReductionVal,
+          },
+        } : {}),
       };
       await createPayment(payload);
+
+      if (usingRateCutReturn && pairedInrVal > 0) {
+        await createPayment({
+          party: data.party,
+          paymentDate: data.paymentDate,
+          amountReceived: pairedInrVal,
+          currency: 'INR',
+          paymentMethod: 'bank_transfer',
+          direction: 'receive',
+        });
+      }
 
       for (const ep of activeExtras) {
         const epAmt = parseFloat(ep.amount) || 0;
@@ -393,9 +465,7 @@ export default function PaymentForm({
           paymentDate: data.paymentDate,
           amountReceived: epAmt,
           currency: ep.currency,
-          paymentMethod: data.paymentMethod,
-          bankReference: data.referenceNumber || '',
-          notes: data.notes ? `${data.notes} (Split ${ep.currency})` : `Multi-currency payment (${ep.currency})`,
+          paymentMethod: 'bank_transfer',
           direction: 'receive',
           isAdvance: epRes.allocations.length === 0 && epRes.openingBalanceAllocations.length === 0,
           allocations: epRes.allocations,
@@ -406,7 +476,11 @@ export default function PaymentForm({
       toast.success(
         activeExtras.length > 0
           ? `Multi-currency payment (${1 + activeExtras.length} currencies) recorded!`
-          : (direction === 'give' ? 'Give payment recorded successfully!' : 'Payment received recorded successfully!')
+          : (usingRateCutReturn && pairedInrVal > 0)
+            ? 'Rate-Cut return & INR payment recorded successfully!'
+            : usingRateCutReturn
+              ? 'Rate-Cut currency return recorded successfully!'
+              : (direction === 'give' ? 'Give payment recorded successfully!' : 'Payment received recorded successfully!')
       );
       onSuccess();
       onClose();
@@ -421,11 +495,17 @@ export default function PaymentForm({
   const salesParties = parties.filter((p) => !p.partyType || p.partyType === 'sales');
   const exchangeParties = parties.filter((p) => p.partyType === 'exchange');
 
-  const currencyChoices = (direction === 'receive' && isExchangeParty)
-    ? ['INR']
-    : (direction === 'give' && isExchangeParty)
-      ? CURRENCIES.filter((c) => c !== 'INR')
-      : CURRENCIES;
+  const excessReturnable = (isExchangeParty && exchangeDues?.currencyGivenDue)
+    ? exchangeDues.currencyGivenDue.filter((d) => (d.excessGiven || 0) > 0.01)
+    : [];
+  const excessCurrencies = excessReturnable.map((d) => d.currency);
+  const activeExchangeCurrDue = isExchangeParty
+    ? (exchangeDues?.currencyGivenDue || []).find((d) => d.currency === payCurrency)?.due || 0
+    : 0;
+
+  const currencyChoices = (direction === 'give' && isExchangeParty)
+    ? CURRENCIES.filter((c) => c !== 'INR')
+    : CURRENCIES;
 
   return (
     <Modal
@@ -441,7 +521,6 @@ export default function PaymentForm({
             type="button"
             onClick={() => {
               setDirection('receive');
-              setMarkAsAdvance(false);
             }}
             className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 transition-all ${
               direction === 'receive'
@@ -456,7 +535,6 @@ export default function PaymentForm({
             type="button"
             onClick={() => {
               setDirection('give');
-              setMarkAsAdvance(false);
             }}
             className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 transition-all ${
               direction === 'give'
@@ -482,7 +560,7 @@ export default function PaymentForm({
             </span>
           ) : (
             <span>
-              <strong>Receive Payment:</strong> Receive <strong>currency</strong> from a <strong>Sales Party</strong> (for sales or advance), or receive <strong>INR</strong> from an <strong>Exchange Party</strong> (reduces INR Receive Due).
+              <strong>Receive Payment:</strong> Receive <strong>currency</strong> from a <strong>Sales Party</strong> (for sales or advance), or receive <strong>INR / returned currency</strong> (USD, GBP, EUR, etc.) from an <strong>Exchange Party</strong>.
             </span>
           )}
         </div>
@@ -543,25 +621,32 @@ export default function PaymentForm({
                       <p className="text-slate-500">No rate-cut dues found for this exchange party.</p>
                     ) : (
                       exchangeDues.currencyGivenDue.map((d) => (
-                        <div key={d.currency} className="flex items-center justify-between">
-                          <span className="text-violet-800">{d.currency} Due:</span>
-                          <div className="flex items-center gap-2">
-                            <span className={`font-bold ${d.due > 0.01 ? 'text-amber-700' : 'text-emerald-700'}`}>
-                              {formatCurrency(d.due, d.currency)}
-                            </span>
-                            {d.due > 0.01 && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setValue('currency', d.currency);
-                                  setValue('amountReceived', d.due);
-                                }}
-                                className="text-[10px] px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 hover:bg-amber-200 font-semibold"
-                              >
-                                Fill
-                              </button>
-                            )}
+                        <div key={d.currency} className="space-y-0.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-violet-800">{d.currency} Due:</span>
+                            <div className="flex items-center gap-2">
+                              <span className={`font-bold ${d.due > 0.01 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                                {formatCurrency(d.due, d.currency)}
+                              </span>
+                              {d.due > 0.01 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setValue('currency', d.currency);
+                                    setValue('amountReceived', d.due);
+                                  }}
+                                  className="text-[10px] px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 hover:bg-amber-200 font-semibold"
+                                >
+                                  Fill
+                                </button>
+                              )}
+                            </div>
                           </div>
+                          {(d.excessGiven || 0) > 0.01 && (
+                            <p className="text-[11px] text-violet-700 font-medium text-right">
+                              Already Excess Given: +{formatCurrency(d.excessGiven, d.currency)}
+                            </p>
+                          )}
                         </div>
                       ))
                     )}
@@ -578,7 +663,10 @@ export default function PaymentForm({
                         {(exchangeDues.inrReceiveDue?.dueINR || 0) > 0.01 && (
                           <button
                             type="button"
-                            onClick={() => setValue('amountReceived', exchangeDues.inrReceiveDue.dueINR)}
+                            onClick={() => {
+                              setValue('currency', 'INR');
+                              setValue('amountReceived', exchangeDues.inrReceiveDue.dueINR);
+                            }}
                             className="text-[10px] px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 hover:bg-emerald-200 font-semibold"
                           >
                             Fill
@@ -586,6 +674,31 @@ export default function PaymentForm({
                         )}
                       </div>
                     </div>
+                    {excessReturnable.length > 0 && (
+                      <div className="pt-2 mt-1.5 border-t border-violet-200/70 space-y-1">
+                        <p className="font-semibold text-violet-950">Excess Currency Held (Returnable):</p>
+                        {excessReturnable.map((d) => (
+                          <div key={`ex-${d.currency}`} className="flex items-center justify-between">
+                            <span className="text-violet-800">{d.currency} Excess:</span>
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-violet-700">
+                                {formatCurrency(d.excessGiven, d.currency)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setValue('currency', d.currency);
+                                  setValue('amountReceived', d.excessGiven);
+                                }}
+                                className="text-[10px] px-2 py-0.5 rounded-md bg-violet-100 text-violet-800 hover:bg-violet-200 font-semibold"
+                              >
+                                Fill
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </>
                 )}
               </div>
@@ -643,10 +756,15 @@ export default function PaymentForm({
                     ))}
                     {partyOutstanding.filter((b) => (b.advance || 0) > 0.01).map((b) => (
                       <div key={`adv-${b.currency}`} className="flex justify-between">
-                        <span className="text-violet-700">Advance Held ({b.currency}):</span>
+                        <span className="text-violet-700">Credit / To Give ({b.currency}):</span>
                         <span className="font-bold text-violet-700">{formatCurrency(b.advance, b.currency)}</span>
                       </div>
                     ))}
+                    {partyOutstanding.some((b) => (b.advance || 0) > 0.01) && partyOutstanding.some((b) => b.outstanding > 0.01) && (
+                      <p className="text-[11px] text-violet-700 pt-1 border-t border-amber-200/70">
+                        To adjust existing credit against an invoice in any currency, use Payment History → Allocations.
+                      </p>
+                    )}
                     {partyOutstanding.every((b) => b.outstanding <= 0.01 && (b.payableDue || 0) <= 0.01) && (
                       <p className="text-emerald-700 font-medium">✓ No outstanding balance</p>
                     )}
@@ -668,12 +786,13 @@ export default function PaymentForm({
             <label className="label">
               {direction === 'give'
                 ? (isExchangeParty ? 'Currency Amount Given *' : 'Advance Amount Returned *')
-                : (isExchangeParty ? 'INR Amount Received *' : 'Amount Received *')}
+                : (isExchangeParty
+                  ? (payCurrency === 'INR' ? 'INR Amount Received *' : `${payCurrency} Currency Returned *`)
+                  : 'Amount Received *')}
             </label>
             <div className="flex gap-2">
               <select
                 className="input w-24 sm:w-28 flex-shrink-0"
-                disabled={direction === 'receive' && isExchangeParty}
                 {...register('currency')}
               >
                 {currencyChoices.map((c) => (
@@ -691,7 +810,7 @@ export default function PaymentForm({
             {errors.amountReceived && <p className="text-red-500 text-xs mt-1">{errors.amountReceived.message}</p>}
 
             {/* Button to add extra currency (e.g. GBP + USD) for sales party */}
-            {direction === 'receive' && !isExchangeParty && !markAsAdvance && selectedPartyId && (
+            {direction === 'receive' && !isExchangeParty && selectedPartyId && (
               <button
                 type="button"
                 onClick={() => {
@@ -722,12 +841,114 @@ export default function PaymentForm({
                     Exceeds party's available {payCurrency} advance / payable due ({formatCurrency(salesPartyGiveableInCurr, payCurrency)}).
                   </p>
                 )}
+                {isExchangeParty && selectedPartyObj && amountVal > activeExchangeCurrDue + 0.01 && (
+                  <p className="text-violet-700 font-medium">
+                    {formatCurrency(round2(amountVal - activeExchangeCurrDue), payCurrency)} above current Rate-Cut due ({formatCurrency(activeExchangeCurrDue, payCurrency)}) will be recorded as Excess / Advance Given with {selectedPartyObj.name}.
+                  </p>
+                )}
               </div>
             )}
           </div>
 
+          {/* Exchange Party Rate-Cut Return Controls (any foreign currency) */}
+          {direction === 'receive' && isExchangeParty && payCurrency !== 'INR' && selectedPartyObj && (
+            <div className="sm:col-span-2 p-3.5 rounded-xl border border-blue-200 bg-blue-50/50 space-y-3 text-xs tabular-nums">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isRateCutReturn}
+                  onChange={(e) => setIsRateCutReturn(e.target.checked)}
+                  className="mt-0.5 rounded border-blue-300 text-blue-600 focus:ring-blue-500"
+                />
+                <div>
+                  <span className="font-semibold text-blue-950 block">
+                    Return Against Rate-Cut (Partial / Cancelled {payCurrency} Exchange)
+                  </span>
+                  <span className="text-blue-700 text-[11px]">
+                    Check this if the exchange party could not exchange this {payCurrency} into INR and is returning it against a Rate-Cut (reduces both Rate-Cut {payCurrency} & INR Receive Due without creating an unpaid {payCurrency} due). Leave unchecked only if returning unlinked Excess {payCurrency}.
+                  </span>
+                </div>
+              </label>
+
+              {isRateCutReturn && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                  <div>
+                    <label className="text-[10px] font-semibold uppercase text-blue-900 block mb-1">
+                      Rate-Cut Reference ({payCurrency})
+                    </label>
+                    <select
+                      className="input text-xs py-1.5 bg-white"
+                      value={selectedRateCutId}
+                      onChange={(e) => setSelectedRateCutId(e.target.value)}
+                    >
+                      <option value="">Manual Rate / Overall</option>
+                      {partyRateCuts
+                        .filter((rc) => rc.foreignCurrency === payCurrency)
+                        .map((rc) => (
+                          <option key={rc._id} value={rc._id}>
+                            {formatCurrency(rc.foreignAmountExchanged ?? rc.foreignAmount ?? 0, rc.foreignCurrency)} @ ₹{rc.exchangeRate} = {formatINR(rc.netINRReceived)}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-semibold uppercase text-blue-900 block mb-1">
+                      INR Due Reduction (₹)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="200000"
+                      className="input text-xs py-1.5 bg-white font-semibold"
+                      value={inrReductionInput}
+                      onChange={(e) => setInrReductionInput(e.target.value)}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-semibold uppercase text-blue-900 block mb-1">
+                      Also Receive INR Now (₹)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="Optional (e.g. 30000)"
+                      className="input text-xs py-1.5 bg-white font-semibold"
+                      value={inrReceivedWithReturn}
+                      onChange={(e) => setInrReceivedWithReturn(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="sm:col-span-3 p-2 rounded-lg bg-white/80 border border-blue-100 text-[11px] text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Wallet: <strong className="text-emerald-700">+{formatCurrency(amountVal || 0, payCurrency)}</strong>
+                      {' • '}
+                      Currency Given Due: <strong>Unchanged</strong>
+                    </span>
+                    <span>
+                      INR Due after save:{' '}
+                      <strong className="text-blue-900">
+                        {formatINR(
+                          Math.max(
+                            0,
+                            (exchangeDues?.inrReceiveDue?.dueINR || 0) -
+                              (parseFloat(inrReductionInput) || 0) -
+                              (parseFloat(inrReceivedWithReturn) || 0)
+                          )
+                        )}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Extra Multi-Currency Split Rows */}
-          {direction === 'receive' && !isExchangeParty && !markAsAdvance && extraPayments.length > 0 && (
+          {direction === 'receive' && !isExchangeParty && extraPayments.length > 0 && (
             <div className="sm:col-span-2 p-3.5 rounded-xl border border-violet-200 bg-violet-50/50 space-y-3">
               <div className="flex items-center justify-between">
                 <p className="text-xs font-semibold text-violet-950">
@@ -832,26 +1053,6 @@ export default function PaymentForm({
             </div>
           )}
 
-          {/* Advance checkbox for Receive Payment from Sales Party */}
-          {direction === 'receive' && !isExchangeParty && !pinnedInvoice && (
-            <div className="flex items-center">
-              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-violet-200 bg-violet-50/50 cursor-pointer w-full hover:bg-violet-50 transition-colors">
-                <input
-                  type="checkbox"
-                  checked={markAsAdvance}
-                  onChange={(e) => setMarkAsAdvance(e.target.checked)}
-                  className="mt-0.5 rounded border-slate-300 text-violet-600 focus:ring-violet-500"
-                />
-                <div className="text-xs">
-                  <span className="font-semibold text-violet-950 block">Record as Advance Payment</span>
-                  <span className="text-violet-700">
-                    Keep unallocated as advance (can be used later in Sold Items → Advance Payment Sale or returned via Give Payment).
-                  </span>
-                </div>
-              </label>
-            </div>
-          )}
-
           {/* Pinned invoice info */}
           {direction === 'receive' && !isExchangeParty && pinnedInvoice && (
             <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/60 space-y-1">
@@ -926,41 +1127,6 @@ export default function PaymentForm({
               </div>
             </div>
           )}
-
-          {/* Payment Method */}
-          <div>
-            <label className="label">Payment Method *</label>
-            <select className="input" {...register('paymentMethod')}>
-              {PAYMENT_METHODS.map((m) => (
-                <option key={m.value} value={m.value}>{m.label}</option>
-              ))}
-            </select>
-            {errors.paymentMethod && <p className="text-red-500 text-xs mt-1">{errors.paymentMethod.message}</p>}
-          </div>
-
-          {/* Reference Number */}
-          <div>
-            <label className="label">Bank / Wire Reference</label>
-            <input
-              type="text"
-              placeholder="e.g. WIRE-889312 or UTR/Cheque #"
-              className="input font-mono"
-              {...register('referenceNumber')}
-            />
-          </div>
-
-          {/* Notes */}
-          <div className="sm:col-span-2">
-            <label className="label">Notes / Remarks</label>
-            <input
-              type="text"
-              placeholder={direction === 'give'
-                ? (isExchangeParty ? 'Currency handed over for rate-cut' : 'Advance refunded — order cancelled')
-                : (isExchangeParty ? 'INR settlement received' : 'Received from customer')}
-              className="input"
-              {...register('notes')}
-            />
-          </div>
         </div>
 
         {/* Action Buttons */}

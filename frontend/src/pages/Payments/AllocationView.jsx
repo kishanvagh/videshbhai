@@ -82,7 +82,7 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
       toast.error('Please enter a valid amount');
       return;
     }
-    if (amt > unallocatedBalance) {
+    if (amt > unallocatedBalance + 0.01) {
       toast.error(`Amount exceeds unallocated balance (${formatCurrency(unallocatedBalance, currency)})`);
       return;
     }
@@ -249,10 +249,17 @@ export default function AllocationView({ isOpen, onClose, payment, onUpdated }) 
                       type="number"
                       step="0.0001"
                       min="0"
-                      placeholder="e.g. 1.12"
+                      placeholder="e.g. 1.25"
                       className="input font-semibold w-32 tabular-nums"
                       value={exchangeRateInput}
-                      onChange={(e) => setExchangeRateInput(e.target.value)}
+                      onChange={(e) => {
+                        setExchangeRateInput(e.target.value);
+                        const r = parseFloat(e.target.value) || 0;
+                        if (r > 0 && selInvoice) {
+                          const exactSrc = Math.min(unallocatedBalance, (parseFloat(selInvoice.outstanding) || 0) / r);
+                          setNewAllocAmount((Math.round((exactSrc + Number.EPSILON) * 100) / 100).toString());
+                        }
+                      }}
                     />
                     <span className="text-xs text-slate-600">{selInvoice.currency}</span>
                   </div>

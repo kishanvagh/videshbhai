@@ -7,7 +7,6 @@ import {
   Trash2,
   Eye,
   Ban,
-  Sparkles,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import TopBar from '../../components/Layout/TopBar';
@@ -35,13 +34,11 @@ export default function SoldItems() {
   const [partyFilter, setPartyFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [currencyFilter, setCurrencyFilter] = useState('');
-  const [saleTypeFilter, setSaleTypeFilter] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
 
   // Modals
   const [isFormOpen, setIsFormOpen] = useState(false);
-  const [initialIsAdvanceSale, setInitialIsAdvanceSale] = useState(false);
   const [selectedSale, setSelectedSale] = useState(null);
   const [viewSaleModal, setViewSaleModal] = useState(null);
   const [saleToCancel, setSaleToCancel] = useState(null);
@@ -59,7 +56,6 @@ export default function SoldItems() {
         party: partyFilter,
         status: statusFilter,
         currency: currencyFilter,
-        isAdvanceSale: saleTypeFilter || undefined,
         startDate,
         endDate,
       };
@@ -97,7 +93,7 @@ export default function SoldItems() {
 
   useEffect(() => {
     fetchSales();
-  }, [page, partyFilter, statusFilter, currencyFilter, saleTypeFilter, startDate, endDate]);
+  }, [page, partyFilter, statusFilter, currencyFilter, startDate, endDate]);
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
@@ -105,15 +101,13 @@ export default function SoldItems() {
     fetchSales();
   };
 
-  const handleOpenAdd = (advanceMode = false) => {
+  const handleOpenAdd = () => {
     setSelectedSale(null);
-    setInitialIsAdvanceSale(advanceMode);
     setIsFormOpen(true);
   };
 
   const handleOpenEdit = (sale) => {
     setSelectedSale(sale);
-    setInitialIsAdvanceSale(Boolean(sale?.isAdvanceSale));
     setIsFormOpen(true);
   };
 
@@ -149,24 +143,16 @@ export default function SoldItems() {
 
   return (
     <div className="pb-12">
-      <TopBar title="Sold Items" subtitle="Manage jewelry sales invoices, advance payment sales, and settlements">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => handleOpenAdd(true)}
-            className="btn-secondary border-violet-200 bg-violet-50/70 text-violet-800 hover:bg-violet-100 text-xs sm:text-sm py-2"
-          >
-            <Sparkles size={15} className="text-violet-600" /> Advance Payment Sale
-          </button>
-          <button onClick={() => handleOpenAdd(false)} className="btn-primary text-xs sm:text-sm py-2">
-            <Plus size={16} /> Add Sale
-          </button>
-        </div>
+      <TopBar title="Sold Items" subtitle="Manage jewelry sales invoices, pricing, and settlements">
+        <button onClick={handleOpenAdd} className="btn-primary text-xs sm:text-sm py-2">
+          <Plus size={16} /> Add Sale
+        </button>
       </TopBar>
 
       <div className="p-4 sm:p-6 space-y-6 max-w-7xl mx-auto">
         {/* Filters Bar */}
         <div className="card p-4 sm:p-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-3">
             <form onSubmit={handleSearchSubmit} className="sm:col-span-2 relative">
               <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
@@ -215,18 +201,6 @@ export default function SoldItems() {
                 {CURRENCIES.map((c) => (
                   <option key={c} value={c}>{c}</option>
                 ))}
-              </select>
-            </div>
-
-            <div>
-              <select
-                value={saleTypeFilter}
-                onChange={(e) => { setSaleTypeFilter(e.target.value); setPage(1); }}
-                className="input text-xs"
-              >
-                <option value="">All Sale Types</option>
-                <option value="false">Normal Sales</option>
-                <option value="true">Advance Payment Sales</option>
               </select>
             </div>
 
@@ -384,7 +358,7 @@ export default function SoldItems() {
                         title="No sales recorded yet"
                         description="Start creating invoices for jewelry sales to track receivables and profits."
                         action={
-                          <button onClick={() => handleOpenAdd(false)} className="btn-primary text-xs py-2">
+                          <button onClick={handleOpenAdd} className="btn-primary text-xs py-2">
                             <Plus size={14} /> Record First Sale
                           </button>
                         }
@@ -405,7 +379,6 @@ export default function SoldItems() {
         isOpen={isFormOpen}
         onClose={() => setIsFormOpen(false)}
         sale={selectedSale}
-        initialIsAdvanceSale={initialIsAdvanceSale}
         onSuccess={fetchSales}
       />
 

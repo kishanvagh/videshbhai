@@ -16,12 +16,9 @@ const rateCutSchema = z.object({
   foreignCurrency: z.string().min(1, 'Please select foreign currency'),
   foreignAmountExchanged: z.coerce.number().positive('Amount must be greater than 0'),
   exchangeRate: z.coerce.number().positive('Rate must be greater than 0'),
-  bankCharges: z.coerce.number().min(0, 'Fees must be 0 or more').default(0),
   netINRReceived: z.coerce.number().positive('Decided INR receivable must be greater than 0'),
   exchangeDate: z.string().min(1, 'Rate-cut date is required'),
   exchangePartyName: z.string().optional(),
-  referenceNumber: z.string().optional(),
-  notes: z.string().optional(),
 });
 
 export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
@@ -45,23 +42,19 @@ export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
       foreignCurrency: 'USD',
       foreignAmountExchanged: '',
       exchangeRate: '',
-      bankCharges: 0,
       netINRReceived: '',
       exchangeDate: new Date().toISOString().split('T')[0],
       exchangePartyName: '',
-      referenceNumber: '',
-      notes: '',
     },
   });
 
   const selectedCurrency = watch('foreignCurrency');
   const foreignAmount = parseFloat(watch('foreignAmountExchanged') || 0);
   const rate = parseFloat(watch('exchangeRate') || 0);
-  const charges = parseFloat(watch('bankCharges') || 0);
   const netReceived = parseFloat(watch('netINRReceived') || 0);
 
   const calculatedGross = foreignAmount * rate;
-  const calculatedNet = Math.max(0, calculatedGross - charges);
+  const calculatedNet = Math.max(0, calculatedGross);
   const diffFromCalculated = netReceived ? netReceived - calculatedNet : 0;
 
   useEffect(() => {
@@ -97,12 +90,9 @@ export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
           foreignCurrency: exchange.foreignCurrency || 'USD',
           foreignAmountExchanged: exchange.foreignAmountExchanged ?? exchange.amount ?? '',
           exchangeRate: exchange.exchangeRate ?? exchange.rate ?? '',
-          bankCharges: exchange.exchangeFee ?? exchange.bankCharges ?? 0,
           netINRReceived: exchange.netINRReceived ?? exchange.netINR ?? '',
           exchangeDate: exchange.exchangeDate ? new Date(exchange.exchangeDate).toISOString().split('T')[0] : '',
           exchangePartyName: exchange.exchangePartyName || '',
-          referenceNumber: exchange.bankReference || exchange.referenceNumber || '',
-          notes: exchange.notes || '',
         });
       } else {
         reset({
@@ -110,12 +100,9 @@ export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
           foreignCurrency: 'USD',
           foreignAmountExchanged: '',
           exchangeRate: '',
-          bankCharges: 0,
           netINRReceived: '',
           exchangeDate: new Date().toISOString().split('T')[0],
           exchangePartyName: '',
-          referenceNumber: '',
-          notes: '',
         });
       }
     }
@@ -133,8 +120,7 @@ export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
       const chosen = allParties.find((p) => p._id === data.party);
       const payload = {
         ...data,
-        exchangeFee: parseFloat(data.bankCharges) || 0,
-        bankReference: data.referenceNumber || '',
+        exchangeFee: exchange?.exchangeFee ?? 0,
         exchangePartyName: chosen ? chosen.name : data.exchangePartyName,
       };
 
@@ -263,9 +249,8 @@ export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
                 register('foreignAmountExchanged').onChange(e);
                 const amt = parseFloat(e.target.value) || 0;
                 const r = parseFloat(watch('exchangeRate')) || 0;
-                const ch = parseFloat(watch('bankCharges')) || 0;
                 if (amt > 0 && r > 0) {
-                  setValue('netINRReceived', parseFloat(Math.max(0, amt * r - ch).toFixed(2)));
+                  setValue('netINRReceived', parseFloat(Math.max(0, amt * r).toFixed(2)));
                 }
               }}
             />
@@ -287,39 +272,16 @@ export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
                 register('exchangeRate').onChange(e);
                 const r = parseFloat(e.target.value) || 0;
                 const amt = parseFloat(watch('foreignAmountExchanged')) || 0;
-                const ch = parseFloat(watch('bankCharges')) || 0;
                 if (amt > 0 && r > 0) {
-                  setValue('netINRReceived', parseFloat(Math.max(0, amt * r - ch).toFixed(2)));
+                  setValue('netINRReceived', parseFloat(Math.max(0, amt * r).toFixed(2)));
                 }
               }}
             />
             {errors.exchangeRate && <p className="text-red-500 text-xs mt-1">{errors.exchangeRate.message}</p>}
           </div>
 
-          {/* Fees / Charges */}
-          <div>
-            <label className="label">Charges / Fees (₹)</label>
-            <input
-              type="number"
-              step="0.01"
-              placeholder="0.00"
-              className="input tabular-nums"
-              {...register('bankCharges')}
-              onChange={(e) => {
-                register('bankCharges').onChange(e);
-                const ch = parseFloat(e.target.value) || 0;
-                const amt = parseFloat(watch('foreignAmountExchanged')) || 0;
-                const r = parseFloat(watch('exchangeRate')) || 0;
-                if (amt > 0 && r > 0) {
-                  setValue('netINRReceived', parseFloat(Math.max(0, amt * r - ch).toFixed(2)));
-                }
-              }}
-            />
-            {errors.bankCharges && <p className="text-red-500 text-xs mt-1">{errors.bankCharges.message}</p>}
-          </div>
-
           {/* Decided Net INR Receivable */}
-          <div>
+          <div className="sm:col-span-2">
             <div className="flex justify-between items-center mb-1.5">
               <label className="label mb-0">INR Receive Due (₹) *</label>
               {calculatedNet > 0 && (
@@ -354,12 +316,6 @@ export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
               <span className="text-slate-500">Gross INR ({foreignAmount} × ₹{rate}):</span>
               <span className="font-semibold text-slate-800">{formatINR(calculatedGross)}</span>
             </div>
-            {charges > 0 && (
-              <div className="flex justify-between">
-                <span className="text-slate-500">Less Charges:</span>
-                <span className="font-semibold text-red-600">-{formatINR(charges)}</span>
-              </div>
-            )}
             <div className="flex justify-between border-t border-slate-200 pt-2 font-bold">
               <span className="text-slate-900">INR Receive Due (from Exchange Party):</span>
               <span className="text-emerald-700">{formatINR(netReceived || calculatedNet)}</span>
@@ -371,26 +327,6 @@ export default function ExchangeForm({ isOpen, onClose, exchange, onSuccess }) {
             )}
           </div>
         )}
-
-        <div>
-          <label className="label">Reference / Deal ID</label>
-          <input
-            type="text"
-            placeholder="e.g. RC-2026-01"
-            className="input text-xs font-mono"
-            {...register('referenceNumber')}
-          />
-        </div>
-
-        <div>
-          <label className="label">Notes / Remarks</label>
-          <textarea
-            rows="2"
-            placeholder="Rate finalized with exchange party"
-            className="input text-xs"
-            {...register('notes')}
-          />
-        </div>
 
         <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
           <button type="button" onClick={onClose} className="btn-secondary" disabled={submitting}>

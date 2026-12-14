@@ -3,13 +3,15 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import toast from 'react-hot-toast';
-import { Info, Users, Sparkles, AlertCircle } from 'lucide-react';
+import { Info, Users, ArrowLeftRight } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import Modal from '../../components/UI/Modal';
 import LoadingSpinner from '../../components/UI/LoadingSpinner';
 import { getParties, getPartyBalances } from '../../api/parties';
 import { createSale, updateSale } from '../../api/sales';
 import { CURRENCIES, formatCurrency } from '../../utils/formatters';
+
+const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 
 const saleSchema = z.object({
   party: z.string().min(1, 'Please select a customer / party'),
@@ -23,25 +25,21 @@ const saleSchema = z.object({
   estimatedProfitForeign: z.coerce.number().min(0, 'Estimated profit must be 0 or more').default(0),
   homePriceCurrency: z.enum(['INR', 'USD']).default('INR'),
   saleAmountINR: z.coerce.number().min(0, 'Home price must be 0 or more').default(0),
-  notes: z.string().optional(),
 });
 
-export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAdvanceSale = false }) {
+export default function SaleForm({ isOpen, onClose, sale, onSuccess }) {
   const [salesParties, setSalesParties] = useState([]);
   const [exchangeParties, setExchangeParties] = useState([]);
   const [loadingParties, setLoadingParties] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-
-  const [isAdvanceSale, setIsAdvanceSale] = useState(initialIsAdvanceSale);
   const [partyBalances, setPartyBalances] = useState([]);
-  const [advanceAmountToApply, setAdvanceAmountToApply] = useState('');
+  const [crossCreditInputs, setCrossCreditInputs] = useState({});
 
   const {
     register,
     handleSubmit,
     reset,
     watch,
-    setValue,
     formState: { errors },
   } = useForm({
     resolver: zodResolver(saleSchema),
@@ -57,14 +55,13 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
       estimatedProfitForeign: 0,
       homePriceCurrency: 'INR',
       saleAmountINR: '',
-      notes: '',
     },
   });
 
   const selectedPartyId = watch('party');
   const selectedCurrency = watch('foreignCurrency');
   const homePriceCurrency = watch('homePriceCurrency');
-  const saleAmountForeignVal = parseFloat(watch('saleAmountForeign') || 0);
+  const saleAmountVal = parseFloat(watch('saleAmountForeign') || 0);
 
   const loadParties = async () => {
     try {
@@ -83,9 +80,8 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
   useEffect(() => {
     if (isOpen) {
       loadParties();
-      setIsAdvanceSale(sale ? Boolean(sale.isAdvanceSale) : Boolean(initialIsAdvanceSale));
       setPartyBalances([]);
-      setAdvanceAmountToApply('');
+      setCrossCreditInputs({});
       if (sale) {
         reset({
           party: sale.party?._id || sale.party || '',
@@ -99,7 +95,6 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
           estimatedProfitForeign: sale.estimatedProfitForeign ?? sale.profitForeign ?? 0,
           homePriceCurrency: sale.homePriceCurrency || 'INR',
           saleAmountINR: sale.saleAmountINR ?? sale.amountINR ?? '',
-          notes: sale.notes || '',
         });
       } else {
         reset({
@@ -114,15 +109,17 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
           estimatedProfitForeign: 0,
           homePriceCurrency: 'INR',
           saleAmountINR: '',
-          notes: '',
         });
       }
     }
-  }, [isOpen, sale, initialIsAdvanceSale, reset]);
+  }, [isOpen, sale, reset]);
 
-  // Fetch selected party's available advance balances
   useEffect(() => {
-    if (!isOpen || !selectedPartyId) {
+    setCrossCreditInputs({});
+  }, [selectedPartyId, selectedCurrency]);
+
+  useEffect(() => {
+    if (!isOpen || !selectedPartyId || sale) {
       setPartyBalances([]);
       return;
     }
@@ -130,40 +127,71 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
       .then((res) => {
         const list = res.data?.data?.balances || res.data?.balances || [];
         setPartyBalances(Array.isArray(list) ? list : []);
-        if (!sale && isAdvanceSale) {
-          const advList = (Array.isArray(list) ? list : []).filter((b) => (b.advance || 0) > 0.01 && b.currency !== 'INR');
-          if (advList.length > 0 && !advList.find((b) => b.currency === selectedCurrency)) {
-            setValue('foreignCurrency', advList[0].currency);
-          }
-        }
       })
       .catch(() => setPartyBalances([]));
-  }, [isOpen, selectedPartyId]); // eslint-disable-line
+  }, [isOpen, selectedPartyId, sale]);
 
-  const availableAdvances = partyBalances.filter((b) => (b.advance || 0) > 0.01);
-  const availableAdvanceInCurr = partyBalances.find((b) => b.currency === selectedCurrency)?.advance || 0;
-
-  // Auto-fill advance amount to apply when sale price or available advance changes
-  useEffect(() => {
-    if (!sale && isAdvanceSale) {
-      if (availableAdvanceInCurr > 0 && saleAmountForeignVal > 0) {
-        const maxApply = Math.round((Math.min(saleAmountForeignVal, availableAdvanceInCurr) + Number.EPSILON) * 100) / 100;
-        setAdvanceAmountToApply(String(maxApply));
-      } else if (availableAdvanceInCurr > 0) {
-        setAdvanceAmountToApply(String(availableAdvanceInCurr));
-      } else {
-        setAdvanceAmountToApply('');
-      }
-    }
-  }, [isAdvanceSale, availableAdvanceInCurr, saleAmountForeignVal, selectedCurrency, sale]);
-
-  const numericAdvanceApply = parseFloat(advanceAmountToApply) || 0;
-  const maxAllowedApply = Math.min(saleAmountForeignVal || 0, availableAdvanceInCurr || 0);
-  const advanceInvalid = !sale && isAdvanceSale && (
-    availableAdvanceInCurr <= 0.001 ||
-    numericAdvanceApply <= 0 ||
-    numericAdvanceApply > maxAllowedApply + 0.01
+  const toGiveCredits = partyBalances.filter((b) => (b.advance || 0) > 0.01 || (b.payableDue || 0) > 0.01);
+  const sameCurrAdvance = partyBalances.find((b) => b.currency === selectedCurrency)?.advance || 0;
+  const otherCurrCredits = partyBalances.filter(
+    (b) => b.currency !== selectedCurrency && (b.advance || 0) > 0.01
   );
+
+  // Compute cross-currency settlement totals
+  const crossRows = otherCurrCredits.map((b) => {
+    const inp = crossCreditInputs[b.currency] || {};
+    const amt = parseFloat(inp.amount) || 0;
+    const rate = parseFloat(inp.rate) || 0;
+    const settled = amt > 0 && rate > 0 ? round2(amt * rate) : 0;
+    return {
+      currency: b.currency,
+      available: b.advance || 0,
+      amount: amt,
+      rate,
+      settled,
+      exceedsAvail: amt > (b.advance || 0) + 0.01,
+      missingRate: amt > 0 && rate <= 0,
+    };
+  });
+
+  const totalCrossSettled = round2(crossRows.reduce((s, r) => s + r.settled, 0));
+  const sameCurrAutoApplied = !sale && saleAmountVal > 0 && sameCurrAdvance > 0
+    ? round2(Math.min(Math.max(0, saleAmountVal - totalCrossSettled), sameCurrAdvance))
+    : 0;
+  const totalCreditSettled = round2(totalCrossSettled + sameCurrAutoApplied);
+  const remainingInvoiceDue = saleAmountVal > 0 ? Math.max(0, round2(saleAmountVal - totalCreditSettled)) : 0;
+
+  const crossInvalid = !sale && (
+    (saleAmountVal > 0 && totalCrossSettled > saleAmountVal + 0.01) ||
+    crossRows.some((r) => r.exceedsAvail || r.missingRate)
+  );
+
+  const handleCrossRateChange = (curr, avail, newRateStr) => {
+    const r = parseFloat(newRateStr) || 0;
+    const otherSettled = crossRows
+      .filter((x) => x.currency !== curr)
+      .reduce((s, x) => s + x.settled, 0);
+    const remainingNeeded = Math.max(0, (saleAmountVal || 0) - otherSettled);
+
+    setCrossCreditInputs((prev) => {
+      const existingAmt = parseFloat(prev[curr]?.amount) || 0;
+      let nextAmtStr = prev[curr]?.amount ?? '';
+      if (r > 0 && remainingNeeded > 0 && (!prev[curr]?.manualAmt || existingAmt === 0)) {
+        nextAmtStr = String(round2(Math.min(avail, remainingNeeded / r)));
+      }
+      return {
+        ...prev,
+        [curr]: { ...(prev[curr] || {}), rate: newRateStr, amount: nextAmtStr },
+      };
+    });
+  };
+
+  const handleCrossAmountChange = (curr, newAmtStr) => {
+    setCrossCreditInputs((prev) => ({
+      ...prev,
+      [curr]: { ...(prev[curr] || {}), amount: newAmtStr, manualAmt: true },
+    }));
+  };
 
   const onSubmit = async (data) => {
     try {
@@ -172,13 +200,18 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
         await updateSale(sale._id, data);
         toast.success('Sale invoice updated successfully');
       } else {
-        const payload = {
+        const crossCurrencyCredits = crossRows
+          .filter((r) => r.amount > 0 && r.rate > 0)
+          .map((r) => ({
+            currency: r.currency,
+            amountToApply: round2(r.amount),
+            exchangeRate: r.rate,
+          }));
+        await createSale({
           ...data,
-          isAdvanceSale,
-          advanceAmountToApply: isAdvanceSale ? numericAdvanceApply : 0,
-        };
-        await createSale(payload);
-        toast.success(isAdvanceSale ? 'Advance payment sale recorded & settled!' : 'Sale recorded successfully');
+          ...(crossCurrencyCredits.length > 0 ? { crossCurrencyCredits } : {}),
+        });
+        toast.success('Sale recorded successfully');
       }
       onSuccess();
       onClose();
@@ -196,55 +229,16 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title={sale ? 'Edit Sale Invoice' : (isAdvanceSale ? 'Record Advance Payment Sale' : 'Record New Jewelry Sale')}
+      title={sale ? 'Edit Sale Invoice' : 'Record New Jewelry Sale'}
       size="lg"
     >
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-        {/* Sale Type Toggle (only when creating) */}
-        {!sale && (
-          <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
-            <button
-              type="button"
-              onClick={() => setIsAdvanceSale(false)}
-              className={`py-2 px-3 rounded-lg text-xs font-semibold transition-all ${
-                !isAdvanceSale
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              Normal Sale
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsAdvanceSale(true)}
-              className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                isAdvanceSale
-                  ? 'bg-violet-600 text-white shadow-sm'
-                  : 'text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <Sparkles size={14} />
-              Advance Payment Sale
-            </button>
-          </div>
-        )}
-
         {/* Note Banner */}
-        <div className={`flex items-start gap-2.5 p-3.5 rounded-xl border text-xs ${
-          isAdvanceSale
-            ? 'bg-violet-50/70 border-violet-200 text-violet-900'
-            : 'bg-amber-50/70 border-amber-200 text-amber-900'
-        }`}>
+        <div className="flex items-start gap-2.5 p-3.5 rounded-xl border text-xs bg-amber-50/70 border-amber-200 text-amber-900">
           <Info size={16} className="flex-shrink-0 mt-0.5" />
-          {isAdvanceSale ? (
-            <div>
-              <span className="font-semibold">Advance Payment Sale:</span> Settle this gold sale directly against advance payment(s) already received from the selected sales party.
-            </div>
-          ) : (
-            <div>
-              <span className="font-semibold">Multi-Currency Sale:</span> Sale price and estimated profit are recorded in the customer&apos;s currency. The optional <span className="underline font-semibold">Home Price</span> tracks domestic (INR) value for reference only.
-            </div>
-          )}
+          <div>
+            <span className="font-semibold">Multi-Currency Sale:</span> Sale price and estimated profit are recorded in the customer&apos;s currency. The optional <span className="underline font-semibold">Home Price</span> tracks domestic (INR) value for reference only.
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -302,23 +296,19 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
             )}
             {errors.party && <p className="text-red-500 text-xs mt-1">{errors.party.message}</p>}
 
-            {/* Available Advance Info */}
-            {selectedPartyId && availableAdvances.length > 0 && (
-              <div className="mt-2 p-2.5 rounded-xl bg-violet-50 border border-violet-200 text-xs flex items-center justify-between gap-2">
-                <div>
-                  <span className="text-violet-800 font-semibold">Advance Available: </span>
-                  <span className="font-bold text-violet-950 tabular-nums">
-                    {availableAdvances.map((b) => formatCurrency(b.advance, b.currency)).join(' | ')}
-                  </span>
-                </div>
-                {!sale && !isAdvanceSale && (
-                  <button
-                    type="button"
-                    onClick={() => setIsAdvanceSale(true)}
-                    className="text-[11px] font-bold text-violet-700 underline hover:text-violet-900 shrink-0"
-                  >
-                    Use Advance
-                  </button>
+            {/* Existing Credit / To Give Info */}
+            {!sale && selectedPartyId && toGiveCredits.length > 0 && (
+              <div className="mt-2 p-2.5 rounded-xl bg-violet-50 border border-violet-200 text-xs">
+                <span className="text-violet-800 font-semibold">Credit Available (To Give): </span>
+                <span className="font-bold text-violet-950 tabular-nums">
+                  {toGiveCredits
+                    .map((b) => formatCurrency((b.advance || 0) + (b.payableDue || 0), b.currency))
+                    .join(' | ')}
+                </span>
+                {sameCurrAdvance > 0.01 && (
+                  <p className="text-[11px] text-violet-700 mt-0.5">
+                    Existing {selectedCurrency} credit will automatically offset this sale.
+                  </p>
                 )}
               </div>
             )}
@@ -405,56 +395,99 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
               {errors.estimatedProfitForeign && <p className="text-red-500 text-xs mt-1">{errors.estimatedProfitForeign.message}</p>}
             </div>
 
-            {/* Advance Payment Settlement Box */}
-            {!sale && isAdvanceSale && (
-              <div className="sm:col-span-2 p-3.5 rounded-xl bg-violet-50/80 border border-violet-200 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-violet-900">Advance Payment Adjustment ({selectedCurrency})</span>
-                  <span className="text-xs text-violet-700 tabular-nums">
-                    Available: <strong>{formatCurrency(availableAdvanceInCurr, selectedCurrency)}</strong>
+            {/* Cross-Currency Credit Adjustment (e.g. existing GBP/EUR/INR credit against USD sale) */}
+            {!sale && otherCurrCredits.length > 0 && (
+              <div className="sm:col-span-2 p-3.5 rounded-xl bg-violet-50/70 border border-violet-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-violet-950 flex items-center gap-1.5">
+                    <ArrowLeftRight size={14} className="text-violet-700" />
+                    Adjust Existing Credit Against This {selectedCurrency} Sale (Any Currency)
                   </span>
+                  {saleAmountVal > 0 && totalCreditSettled > 0 && (
+                    <span className="text-xs font-semibold text-slate-800 tabular-nums">
+                      Remaining Due: <span className={remainingInvoiceDue > 0.01 ? 'text-amber-700' : 'text-emerald-700'}>{formatCurrency(remainingInvoiceDue, selectedCurrency)}</span>
+                    </span>
+                  )}
                 </div>
 
-                {!selectedPartyId ? (
-                  <p className="text-xs text-violet-700 italic">Select a Sales Party above to check available advance balance.</p>
-                ) : availableAdvanceInCurr <= 0.001 ? (
-                  <div className="flex items-start gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl p-2.5">
-                    <AlertCircle size={15} className="flex-shrink-0 mt-0.5" />
-                    <div>
-                      <p className="font-semibold">No advance balance available in {selectedCurrency} for this party.</p>
-                      <Link to="/payments" onClick={onClose} className="underline font-semibold text-red-800">
-                        Go to Payments → Receive Payment to record advance first
-                      </Link>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div className="flex flex-wrap items-center gap-3">
-                      <div className="flex-1 min-w-[160px]">
-                        <label className="label text-xs text-violet-900">Advance to Apply ({selectedCurrency}) *</label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0.01"
-                          max={maxAllowedApply}
-                          value={advanceAmountToApply}
-                          onChange={(e) => setAdvanceAmountToApply(e.target.value)}
-                          className="input font-bold text-violet-950 tabular-nums"
-                        />
-                      </div>
-                      <div className="text-right text-xs pt-4 tabular-nums">
-                        <span className="text-slate-500 block">Remaining Due:</span>
-                        <span className="font-bold text-slate-900">
-                          {formatCurrency(Math.max(0, saleAmountForeignVal - numericAdvanceApply), selectedCurrency)}
+                {crossRows.map((r) => {
+                  const inp = crossCreditInputs[r.currency] || {};
+                  const remCredit = Math.max(0, round2(r.available - r.amount));
+                  return (
+                    <div key={r.currency} className="p-3 rounded-xl bg-white border border-violet-100 space-y-2 text-xs tabular-nums">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-800">
+                          {r.currency} Credit Available:{' '}
+                          <span className="text-violet-700 font-bold">{formatCurrency(r.available, r.currency)}</span>
                         </span>
+                        {(inp.amount || inp.rate) && (
+                          <button
+                            type="button"
+                            onClick={() => setCrossCreditInputs((prev) => ({ ...prev, [r.currency]: { amount: '', rate: '' } }))}
+                            className="text-[11px] font-semibold text-slate-500 hover:text-red-600 underline"
+                          >
+                            Clear
+                          </button>
+                        )}
                       </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[10px] font-semibold uppercase text-slate-500 block mb-1">
+                            Exchange Rate (1 {r.currency} = ? {selectedCurrency})
+                          </label>
+                          <input
+                            type="number"
+                            step="0.0001"
+                            min="0"
+                            placeholder="e.g. 1.25"
+                            value={inp.rate || ''}
+                            onChange={(e) => handleCrossRateChange(r.currency, r.available, e.target.value)}
+                            className="input text-xs py-1.5 font-semibold tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-semibold uppercase text-slate-500 block mb-1">
+                            Apply Credit ({r.currency})
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            max={r.available}
+                            placeholder="0.00"
+                            value={inp.amount || ''}
+                            onChange={(e) => handleCrossAmountChange(r.currency, e.target.value)}
+                            className="input text-xs py-1.5 font-semibold tabular-nums"
+                          />
+                        </div>
+                      </div>
+
+                      {r.amount > 0 && r.rate > 0 && (
+                        <p className="text-[11px] text-emerald-700 font-medium">
+                          {formatCurrency(r.amount, r.currency)} @ {r.rate} → settles{' '}
+                          <strong>{formatCurrency(r.settled, selectedCurrency)}</strong> | Remaining {r.currency} Credit (To Give):{' '}
+                          <strong>{formatCurrency(remCredit, r.currency)}</strong>
+                        </p>
+                      )}
+                      {r.exceedsAvail && (
+                        <p className="text-[11px] text-red-600 font-medium">
+                          Exceeds available {r.currency} credit ({formatCurrency(r.available, r.currency)}).
+                        </p>
+                      )}
+                      {r.missingRate && (
+                        <p className="text-[11px] text-amber-700 font-medium">
+                          Enter rate (1 {r.currency} = ? {selectedCurrency}) to convert and apply this {r.currency} credit.
+                        </p>
+                      )}
                     </div>
-                    {numericAdvanceApply > maxAllowedApply + 0.01 && (
-                      <p className="text-xs text-red-600 font-medium">
-                        Cannot exceed {formatCurrency(maxAllowedApply, selectedCurrency)}.
-                      </p>
-                    )}
-                  </>
+                  );
+                })}
+
+                {saleAmountVal > 0 && totalCrossSettled > saleAmountVal + 0.01 && (
+                  <p className="text-xs text-red-600 font-semibold">
+                    Total adjusted credit ({formatCurrency(totalCrossSettled, selectedCurrency)}) cannot exceed sale price ({formatCurrency(saleAmountVal, selectedCurrency)}).
+                  </p>
                 )}
               </div>
             )}
@@ -487,17 +520,6 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
           </div>
         </div>
 
-        {/* Notes */}
-        <div>
-          <label className="label">Notes / Remarks</label>
-          <textarea
-            rows="2"
-            className="input"
-            placeholder="Custom design order, delivery due in 10 days"
-            {...register('notes')}
-          />
-        </div>
-
         {/* Actions */}
         <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
           <button type="button" onClick={onClose} className="btn-secondary" disabled={submitting}>
@@ -505,11 +527,11 @@ export default function SaleForm({ isOpen, onClose, sale, onSuccess, initialIsAd
           </button>
           <button
             type="submit"
-            disabled={submitting || noSalesParties || advanceInvalid}
+            disabled={submitting || noSalesParties || crossInvalid}
             className="btn-primary"
           >
             {submitting && <LoadingSpinner size="sm" />}
-            {sale ? 'Update Invoice' : (isAdvanceSale ? 'Save Advance Payment Sale' : 'Save Sale Invoice')}
+            {sale ? 'Update Invoice' : 'Save Sale Invoice'}
           </button>
         </div>
       </form>
