@@ -173,8 +173,16 @@ const getPartyTable = async (req, res, next) => {
       const toGive = (dues.currencyGivenDue || [])
         .filter(d => (d.due || 0) > 0.01)
         .map(d => ({ currency: d.currency, amount: decimal.round2(d.due) }));
+      const toReceive = [];
       const dueINR = decimal.round2(dues.inrReceiveDue?.dueINR || 0);
-      const toReceive = dueINR > 0.01 ? [{ currency: 'INR', amount: dueINR }] : [];
+      if (dueINR > 0.01) {
+        toReceive.push({ currency: 'INR', amount: dueINR, type: 'inr' });
+      }
+      (dues.currencyGivenDue || [])
+        .filter(d => (d.excessGiven || 0) > 0.01)
+        .forEach(d => {
+          toReceive.push({ currency: d.currency, amount: decimal.round2(d.excessGiven), type: 'excess' });
+        });
       return {
         party: { _id: party._id, name: party.name, country: party.country, preferredCurrency: party.preferredCurrency },
         toGive,

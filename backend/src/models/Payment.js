@@ -66,6 +66,20 @@ const paymentSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  rateCutReturn: {
+    isRateCutReturn: {
+      type: Boolean,
+      default: false
+    },
+    exchange: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'CurrencyExchange'
+    },
+    inrReduction: {
+      type: Number,
+      default: 0
+    }
+  },
   openingBalanceAllocations: [{
     openingBalance: {
       type: mongoose.Schema.Types.ObjectId,

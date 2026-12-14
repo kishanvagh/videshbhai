@@ -310,6 +310,26 @@ const getPartyLedger = async (req, res, next) => {
             credit: decimal.round2(p.amountReceived),
             reference: p.bankReference || '-',
           });
+        } else if (p.currency !== 'INR' && p.direction === 'receive') {
+          const isRcReturn = Boolean(p.rateCutReturn?.isRateCutReturn);
+          const inrRed = isRcReturn ? decimal.round2(p.rateCutReturn.inrReduction || 0) : 0;
+          exEntries.push({
+            id: p._id,
+            date: p.paymentDate || p.createdAt,
+            createdAt: p.createdAt,
+            type: isRcReturn ? 'rate_cut_return' : 'currency_returned',
+            description: isRcReturn
+              ? `Rate-Cut Return (${p.currency} returned, INR Due -₹${inrRed.toLocaleString('en-IN')}) via ${p.paymentMethod.replace('_', ' ')}${p.notes ? ' - ' + p.notes : ''}`
+              : `Excess Currency Returned via ${p.paymentMethod.replace('_', ' ')}${p.notes ? ' - ' + p.notes : ''}`,
+            currency: p.currency,
+            amountForeign: decimal.round2(p.amountReceived),
+            amountINR: inrRed,
+            currencyGivenDelta: isRcReturn ? 0 : decimal.round2(p.amountReceived),
+            inrReceiveDelta: isRcReturn ? -inrRed : 0,
+            debit: isRcReturn ? 0 : decimal.round2(p.amountReceived),
+            credit: isRcReturn ? inrRed : 0,
+            reference: p.bankReference || '-',
+          });
         } else {
           exEntries.push({
             id: p._id,

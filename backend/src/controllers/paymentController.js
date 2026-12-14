@@ -1,6 +1,7 @@
 const Payment = require('../models/Payment');
 const Sale = require('../models/Sale');
 const Party = require('../models/Party');
+const CurrencyExchange = require('../models/CurrencyExchange');
 const OpeningBalance = require('../models/OpeningBalance');
 const PaymentAllocation = require('../models/PaymentAllocation');
 const AuditLog = require('../models/AuditLog');
@@ -156,7 +157,11 @@ const createPayment = async (req, res, next) => {
       isAdvance,
       direction: rawDirection,
       allocations,
-      openingBalanceAllocations
+      openingBalanceAllocations,
+      rateCutReturn,
+      isRateCutReturn,
+      exchangeId,
+      inrReduction
     } = req.body;
 
     if (!partyId) {
@@ -180,11 +185,9 @@ const createPayment = async (req, res, next) => {
     // Enforce business flow rules by party type and direction
     if (direction === 'receive') {
       if (isExchangeParty) {
-        // Receiving payment from an exchange party is always in INR
-        if (currency && currency !== 'INR') {
-          return error(res, 'Payments received from an exchange party must be in INR', 400);
-        }
-        paymentCurrency = 'INR';
+        // Receiving INR settles INR Receive Due; receiving any foreign currency (USD, GBP, EUR, etc.)
+        // returns unconverted/excess currency back into our Currency Wallet.
+        paymentCurrency = currency || 'INR';
       }
     } else {
       // direction === 'give'
@@ -337,6 +340,48 @@ const createPayment = async (req, res, next) => {
     // Determine if advance (only sales-party receive payments with no allocations at all)
     const effectiveIsAdvance = direction === 'receive' && !isExchangeParty && (Boolean(isAdvance) || (effectiveAllocations.length === 0 && validatedObAllocations.length === 0));
 
+    // Handle Rate-Cut Return when an exchange party returns foreign currency against a finalized Rate-Cut
+    let rateCutReturnPayload = null;
+    const wantRateCutReturn = Boolean(rateCutReturn?.isRateCutReturn ?? isRateCutReturn);
+    if (direction === 'receive' && isExchangeParty && paymentCurrency !== 'INR' && wantRateCutReturn) {
+      const targetExchangeId = rateCutReturn?.exchange ?? exchangeId ?? null;
+      let resolvedExchangeId = null;
+      let resolvedInrReduction = decimal.round2(parseFloat(rateCutReturn?.inrReduction ?? inrReduction ?? 0) || 0);
+
+      if (resolvedInrReduction < 0) {
+        return error(res, 'INR reduction cannot be negative', 400);
+      }
+
+      if (targetExchangeId) {
+        const rc = await CurrencyExchange.findOne({
+          _id: targetExchangeId,
+          user: req.user.id,
+          party: partyId,
+          isReversed: false,
+        });
+        if (!rc) {
+          return error(res, 'Selected Rate-Cut not found for this exchange party', 404);
+        }
+        if (rc.foreignCurrency !== paymentCurrency) {
+          return error(
+            res,
+            `Rate-Cut currency (${rc.foreignCurrency}) does not match returned currency (${paymentCurrency})`,
+            400
+          );
+        }
+        resolvedExchangeId = rc._id;
+        if (resolvedInrReduction <= 0 && (rc.exchangeRate || 0) > 0) {
+          resolvedInrReduction = decimal.round2(numericAmount * rc.exchangeRate);
+        }
+      }
+
+      rateCutReturnPayload = {
+        isRateCutReturn: true,
+        ...(resolvedExchangeId ? { exchange: resolvedExchangeId } : {}),
+        inrReduction: resolvedInrReduction,
+      };
+    }
+
     // Create payment
     const payment = await Payment.create({
       user: req.user.id,
@@ -349,7 +394,8 @@ const createPayment = async (req, res, next) => {
       notes,
       direction,
       isAdvance: effectiveIsAdvance,
-      openingBalanceAllocations: validatedObAllocations
+      openingBalanceAllocations: validatedObAllocations,
+      ...(rateCutReturnPayload ? { rateCutReturn: rateCutReturnPayload } : {})
     });
 
     if (validatedObAllocations.length > 0 || (direction === 'give' && !isExchangeParty)) {

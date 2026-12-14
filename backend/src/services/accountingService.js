@@ -930,6 +930,7 @@ async function getWalletBalances(userId) {
     inrPaymentGiveAgg,
     inrOpeningAgg,
     inrFromExchangesAgg,
+    inrRateCutReturnAgg,
     inrAdjustmentAgg,
   ] = await Promise.all([
     getCurrencyHoldings(userId),
@@ -955,6 +956,10 @@ async function getWalletBalances(userId) {
         }
       }
     ]),
+    Payment.aggregate([
+      { $match: { user: userObjectId, direction: 'receive', isReversed: false, 'rateCutReturn.isRateCutReturn': true } },
+      { $group: { _id: null, totalInrReduction: { $sum: '$rateCutReturn.inrReduction' } } }
+    ]),
     WalletAdjustment.aggregate([
       { $match: { user: userObjectId, currency: 'INR' } },
       { $group: { _id: null, total: { $sum: '$amount' } } }
@@ -964,7 +969,9 @@ async function getWalletBalances(userId) {
   const inrPaymentsReceived = inrPaymentReceiveAgg.length > 0 ? inrPaymentReceiveAgg[0].total : 0;
   const inrPaymentsGiven = inrPaymentGiveAgg.length > 0 ? inrPaymentGiveAgg[0].total : 0;
   const inrOpeningCashHeld = inrOpeningAgg.length > 0 ? inrOpeningAgg[0].total : 0;
-  const totalRateCutINR = inrFromExchangesAgg.length > 0 ? inrFromExchangesAgg[0].totalNetINR : 0;
+  const rawRateCutINR = inrFromExchangesAgg.length > 0 ? inrFromExchangesAgg[0].totalNetINR : 0;
+  const inrRateCutReturned = inrRateCutReturnAgg.length > 0 ? inrRateCutReturnAgg[0].totalInrReduction : 0;
+  const totalRateCutINR = Math.max(0, decimal.subtract(rawRateCutINR, inrRateCutReturned));
   const inrAdjustment = inrAdjustmentAgg.length > 0 ? inrAdjustmentAgg[0].total : 0;
 
   const inrTotalReceived = decimal.add(
@@ -1342,10 +1349,22 @@ function computeExchangePartyDuesFromDocs(rateCuts, payments, openingBalances = 
   for (const p of payments) {
     if (p.direction === 'give' && p.currency !== 'INR') {
       givenByCurr[p.currency] = decimal.add(givenByCurr[p.currency] || 0, p.amountReceived || 0);
-    } else if ((!p.direction || p.direction === 'receive') && p.currency === 'INR') {
+    } else if (p.direction === 'receive' && p.currency === 'INR') {
       totalReceivedINR = decimal.add(totalReceivedINR, p.amountReceived || 0);
-    } else if ((!p.direction || p.direction === 'receive') && p.currency !== 'INR') {
+    } else if (p.direction === 'receive' && p.currency !== 'INR') {
+      // Explicit receive of foreign currency from an exchange party returns currency back to our wallet.
+      givenByCurr[p.currency] = decimal.subtract(givenByCurr[p.currency] || 0, p.amountReceived || 0);
+      if (p.rateCutReturn?.isRateCutReturn) {
+        // Rate-Cut Return also reduces decided currency & decided INR so Currency Given Due stays unaffected
+        // while INR Receive Due drops by the canceled portion.
+        decidedByCurr[p.currency] = decimal.subtract(decidedByCurr[p.currency] || 0, p.amountReceived || 0);
+        totalDecidedINR = decimal.subtract(totalDecidedINR, p.rateCutReturn.inrReduction || 0);
+      }
+    } else if (!p.direction && p.currency !== 'INR') {
+      // Legacy payments saved without direction represented foreign currency handed to the exchange party
       givenByCurr[p.currency] = decimal.add(givenByCurr[p.currency] || 0, p.amountReceived || 0);
+    } else if (!p.direction && p.currency === 'INR') {
+      totalReceivedINR = decimal.add(totalReceivedINR, p.amountReceived || 0);
     }
   }
 
@@ -1371,14 +1390,14 @@ function computeExchangePartyDuesFromDocs(rateCuts, payments, openingBalances = 
 
   const allCurr = new Set([...Object.keys(decidedByCurr), ...Object.keys(givenByCurr)]);
   const currencyGivenDue = Array.from(allCurr).map((curr) => {
-    const totalDecided = decimal.round2(decidedByCurr[curr] || 0);
-    const totalGiven = decimal.round2(givenByCurr[curr] || 0);
+    const totalDecided = Math.max(0, decimal.round2(decidedByCurr[curr] || 0));
+    const totalGiven = Math.max(0, decimal.round2(givenByCurr[curr] || 0));
     const due = Math.max(0, decimal.round2(decimal.subtract(totalDecided, totalGiven)));
     const excessGiven = Math.max(0, decimal.round2(decimal.subtract(totalGiven, totalDecided)));
     return { currency: curr, totalDecided, totalGiven, due, excessGiven };
   });
 
-  const roundedDecidedINR = decimal.round2(totalDecidedINR);
+  const roundedDecidedINR = Math.max(0, decimal.round2(totalDecidedINR));
   const roundedReceivedINR = decimal.round2(totalReceivedINR);
 
   return {
@@ -1645,6 +1664,7 @@ module.exports = {
   getPartyAvailableAdvance,
   getExchangePartyDues,
   getAllExchangePartyDues,
+  computeExchangePartyDuesFromDocs,
   getPartySalesWithBreakdown,
   getCurrencyHoldings,
   getWalletBalances,

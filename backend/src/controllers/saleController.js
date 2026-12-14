@@ -117,7 +117,8 @@ const createSale = async (req, res, next) => {
       notes,
       isOpeningBalance,
       isAdvanceSale,
-      advanceAmountToApply
+      advanceAmountToApply,
+      crossCurrencyCredits
     } = req.body;
 
     if (!partyId) {
@@ -153,11 +154,50 @@ const createSale = async (req, res, next) => {
       }
     }
 
-    // Validate advance payment sale if requested
+    // Validate advance payment sale & cross-currency credit adjustments
     const effectiveCurrency = foreignCurrency || party.preferredCurrency || 'USD';
     const numericSaleForeign = saleAmountForeign ? decimal.round2(saleAmountForeign) : 0;
     const isAdvSale = Boolean(isAdvanceSale);
     let advancePlan = null;
+    const crossCreditPlans = [];
+    let totalCrossSettled = 0;
+
+    if (!isAdvSale && Array.isArray(crossCurrencyCredits) && crossCurrencyCredits.length > 0 && numericSaleForeign > 0) {
+      for (const item of crossCurrencyCredits) {
+        const srcCurr = item.currency;
+        const reqAmt = decimal.round2(parseFloat(item.amountToApply) || 0);
+        const rate = parseFloat(item.exchangeRate) || 0;
+        if (!srcCurr || srcCurr === effectiveCurrency || reqAmt <= 0) continue;
+        if (rate <= 0) {
+          return error(res, `Exchange rate must be greater than 0 to adjust ${srcCurr} credit against ${effectiveCurrency}`, 400);
+        }
+        const adv = await accountingService.getPartyAvailableAdvance(req.user.id, partyId, srcCurr);
+        const avail = adv.availableInCurrency || 0;
+        if (reqAmt > avail + 0.01) {
+          return error(
+            res,
+            `Requested ${reqAmt} ${srcCurr} exceeds ${party.name}'s available ${srcCurr} credit (${avail} ${srcCurr}).`,
+            400
+          );
+        }
+        const settledInSaleCurr = decimal.round2(decimal.multiply(reqAmt, rate));
+        totalCrossSettled = decimal.add(totalCrossSettled, settledInSaleCurr);
+        crossCreditPlans.push({
+          currency: srcCurr,
+          requestedApply: reqAmt,
+          exchangeRate: rate,
+          settledInSaleCurr,
+          receivePayments: adv.receivePayments
+        });
+      }
+      if (totalCrossSettled > numericSaleForeign + 0.01) {
+        return error(
+          res,
+          `Total adjusted credit (${decimal.round2(totalCrossSettled)} ${effectiveCurrency}) exceeds sale price (${numericSaleForeign} ${effectiveCurrency}).`,
+          400
+        );
+      }
+    }
 
     if (isAdvSale) {
       const adv = await accountingService.getPartyAvailableAdvance(req.user.id, partyId, effectiveCurrency);
@@ -187,7 +227,24 @@ const createSale = async (req, res, next) => {
         return error(res, `Advance amount (${requestedApply}) cannot exceed sale price (${numericSaleForeign}).`, 400);
       }
       advancePlan = { requestedApply, receivePayments: adv.receivePayments };
+    } else if (numericSaleForeign > 0) {
+      // Automatically apply any remaining unallocated credit (To Give) in the sale's currency
+      const remainingSaleNeed = Math.max(0, decimal.round2(decimal.subtract(numericSaleForeign, totalCrossSettled)));
+      if (remainingSaleNeed > 0.001) {
+        const adv = await accountingService.getPartyAvailableAdvance(req.user.id, partyId, effectiveCurrency);
+        const availableCredit = adv.availableInCurrency || 0;
+        if (availableCredit > 0.001) {
+          const autoApply = decimal.round2(Math.min(remainingSaleNeed, availableCredit));
+          if (autoApply > 0.001) {
+            advancePlan = { requestedApply: autoApply, receivePayments: adv.receivePayments };
+          }
+        }
+      }
     }
+
+    const totalAppliedInSaleCurr = decimal.round2(
+      decimal.add(advancePlan ? advancePlan.requestedApply : 0, totalCrossSettled)
+    );
 
     const sale = await Sale.create({
       user: req.user.id,
@@ -207,10 +264,10 @@ const createSale = async (req, res, next) => {
       notes,
       isOpeningBalance: Boolean(isOpeningBalance),
       isAdvanceSale: isAdvSale,
-      advanceAppliedAmount: advancePlan ? advancePlan.requestedApply : 0
+      advanceAppliedAmount: totalAppliedInSaleCurr
     });
 
-    // Apply advance payment allocations FIFO if Advance Payment Sale
+    // Apply same-currency credit FIFO
     if (advancePlan) {
       let remainingToApply = advancePlan.requestedApply;
       for (const entry of advancePlan.receivePayments) {
@@ -225,7 +282,9 @@ const createSale = async (req, res, next) => {
           allocatedAmount: allocAmt,
           currency: effectiveCurrency,
           allocationDate: sale.saleDate,
-          notes: `Advance sale settlement for ${sale.invoiceNumber}`
+          notes: isAdvSale
+            ? `Advance sale settlement for ${sale.invoiceNumber}`
+            : `Auto-applied credit for ${sale.invoiceNumber}`
         });
 
         await AuditLog.create({
@@ -238,6 +297,47 @@ const createSale = async (req, res, next) => {
         });
 
         remainingToApply = decimal.round2(decimal.subtract(remainingToApply, allocAmt));
+      }
+    }
+
+    // Apply cross-currency credits FIFO (e.g. existing GBP credit against USD sale)
+    for (const plan of crossCreditPlans) {
+      let remainingSrc = plan.requestedApply;
+      let remainingTarget = plan.settledInSaleCurr;
+      for (const entry of plan.receivePayments) {
+        if (remainingSrc <= 0.001) break;
+        const allocSrc = decimal.round2(Math.min(entry.unallocated, remainingSrc));
+        if (allocSrc <= 0.001) continue;
+
+        const isLast = decimal.subtract(remainingSrc, allocSrc) <= 0.001;
+        const settledPart = isLast
+          ? decimal.round2(remainingTarget)
+          : decimal.round2(decimal.multiply(allocSrc, plan.exchangeRate));
+
+        const alloc = await PaymentAllocation.create({
+          user: req.user.id,
+          payment: entry.payment._id,
+          sale: sale._id,
+          allocatedAmount: allocSrc,
+          currency: plan.currency,
+          allocationDate: sale.saleDate,
+          isCrossCurrency: true,
+          exchangeRateUsed: plan.exchangeRate,
+          settlementAmountInSaleCurrency: settledPart,
+          notes: `Cross-currency credit: ${allocSrc} ${plan.currency} @ ${plan.exchangeRate} → ${settledPart} ${effectiveCurrency} (${sale.invoiceNumber})`
+        });
+
+        await AuditLog.create({
+          user: req.user.id,
+          entityType: 'PaymentAllocation',
+          entityId: alloc._id,
+          action: 'allocate',
+          after: alloc.toObject(),
+          ip: req.ip
+        });
+
+        remainingSrc = decimal.round2(decimal.subtract(remainingSrc, allocSrc));
+        remainingTarget = Math.max(0, decimal.round2(decimal.subtract(remainingTarget, settledPart)));
       }
     }
 
